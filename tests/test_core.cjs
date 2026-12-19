@@ -79,7 +79,8 @@ test('lead-in: off, 3 s, 5 s; Ready then Begin exactly at clock start', () => {
     assert.equal(t.snapshot(1000 + ms).remaining, 900000);
   }
   const q = new Timer(makePreset('team'));
-  assert.equal(q.start(0, 3)[0].label, 'Question 1. Ready');
+  // T2: the cue is only "Ready" (the question number stays on screen), so it cannot run into "Begin".
+  assert.equal(q.start(0, 3)[0].label, 'Ready');
   const r = new Timer(makePreset('state-2027-math-relays'));
   assert.equal(r.start(0, 3)[0].label, 'Ready');
 });

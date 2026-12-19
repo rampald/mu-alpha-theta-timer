@@ -400,3 +400,71 @@ body.projecting .state-tag { font-size: clamp(1rem, 2.2vw, 2rem); }
 [data-contrast="true"] .primary { background: #ffdf4d; color: #000; border-color: #ffdf4d; }
 [data-contrast="true"] .cue-banner { background: #ffdf4d; color: #000; outline: 4px solid #fff; }
 [data-contrast="true"] .stage::after { opacity: .3; }
+
+/* ===== t55502 T2: fixes and design ideas from the Astra and Carbon reviews ===== */
+/* Astra B23: the cue strip has its own reserved row above the clock. It can never cover the digits or the
+ * question counter, in any look, in projector view or not. Long cues wrap onto a second line (no "..."). */
+.stage { grid-template-rows: auto auto 1fr auto; }
+.cue-row {
+  display: flex; justify-content: center; align-items: center; margin-top: .35rem;
+  min-height: calc(clamp(1.3rem, 2.8vw, 2.7rem) * 1.75);
+}
+.cue-banner {
+  position: static; left: auto; top: auto; transform: none; max-width: 100%;
+  font-size: clamp(1.3rem, 2.8vw, 2.7rem); line-height: 1.15; padding: .22em .8em;
+  white-space: normal; overflow: visible; text-overflow: clip; text-align: center; text-wrap: balance;
+  pointer-events: auto; box-shadow: none;
+}
+@keyframes banner-in {
+  0% { opacity: 0; transform: scale(.95); }
+  8% { opacity: 1; transform: scale(1.03); }
+  15%, 78% { opacity: 1; transform: scale(1); }
+  100% { opacity: 0; transform: scale(1); }
+}
+body.projecting .cue-row { min-height: calc(clamp(1.7rem, 4vw, 4.2rem) * 1.75); }
+body.projecting .cue-banner { font-size: clamp(1.7rem, 4vw, 4.2rem); }
+[data-design="swiss"] .cue-row { justify-content: flex-start; padding-left: 1rem; }
+@media (max-height: 820px) {
+  body.projecting .cue-row { min-height: 3.1rem; margin-top: .1rem; }
+  body.projecting .cue-banner { font-size: 1.65rem; }
+  body.projecting .digits { font-size: min(28cqw, 30vh, 30rem); }
+  body.projecting .digits.long { font-size: min(19cqw, 27vh, 26rem); }
+}
+
+/* Astra B01: when the stage strip is scrolled away or behind a dialog, the same cue shows here, fixed to the
+ * top of the window (inside the open dialog), so a sound always has a cue that can be seen. */
+.cue-toast {
+  position: fixed; top: .5rem; left: 50%; transform: translateX(-50%); z-index: 2147483000;
+  width: max-content; max-width: min(92vw, 60rem); padding: .3em .9em; box-sizing: border-box;
+  background: #ffdf4d; color: #000; border: 3px solid #000; border-radius: .4rem;
+  font-size: clamp(1.25rem, 3vw, 2.5rem); font-weight: 850; line-height: 1.15; text-align: center;
+  box-shadow: 0 .4rem 1.6rem #000a; opacity: 0; visibility: hidden;
+}
+.cue-toast.show { visibility: visible; animation: toast-in 2.6s ease-out forwards; }
+@keyframes toast-in { 0% { opacity: 0; } 5%, 82% { opacity: 1; } 100% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .cue-toast.show { animation: none; opacity: 1; } }
+
+/* Design ideas taken from the reviews. */
+.recipe { margin: .3rem 0 0; color: var(--stage-muted); font-size: clamp(.82rem, 1.2vw, 1.1rem); font-weight: 600; }
+body.projecting .recipe { display: none; }
+.muted-flag { border-style: dashed; color: var(--stage-ink); }
+.muted-flag[hidden] { display: none; }
+.badge.same-as-tag {
+  position: absolute; width: 1px; height: 1px; padding: 0; border: 0; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap;
+}
+.pips { display: flex; gap: .3rem; justify-content: center; align-items: center; height: .9rem; margin: .3rem auto 0; }
+.pips[hidden] { display: none; }
+.pips span { width: clamp(1.3rem, 3vw, 2.8rem); height: .45rem; box-sizing: border-box; border: 2px solid var(--stage-muted); }
+.pips span[data-on="done"] { background: var(--stage-muted); }
+.pips span[data-on="now"] { height: .85rem; background: var(--stage-ink); border-color: var(--stage-ink); }
+[data-design="swiss"] .pips { justify-content: flex-start; margin-left: 0; }
+.ruler .tick[data-passed="true"] { background: var(--cue); top: -.2rem; height: 1.3rem; }
+.proctor-note {
+  display: flex; gap: .7rem; align-items: center; justify-content: space-between; margin-top: .6rem;
+  padding: .55rem .8rem; border: 2px dashed var(--ink); background: var(--panel); color: var(--ink); font-weight: 650;
+}
+.proctor-note[hidden] { display: none; }
+.proctor-note button { flex: none; min-height: 2.2rem; }
+/* Astra I09: white on FAMAT orange was about 3.4 to 1. Near-black on the same orange is about 5.7 to 1. */
+[data-design="scoreboard"]:not([data-contrast="true"]) .primary { color: #140600; }

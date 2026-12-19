@@ -14,7 +14,17 @@
   const maxRooms = 6;
   const stateRelays = 'state-2027-math-relays';
   const relayMinutes = [2, 4, 6];
-  const now = () => Date.now();
+  // T2 (Astra B07, Carbon 2): rounds run on a steady clock. Changing the computer's date or a network time
+  // sync must not add or remove working time. Date.now() is only sampled to notice a sleeping device.
+  const perf = typeof performance === 'object' && typeof performance.now === 'function' ? performance : null;
+  const monoBase = Date.now() - (perf ? perf.now() : 0);
+  let monoShift = 0;
+  let lastRel = 0;
+  let clockNotice = null;
+  let missed = null;
+  let storageOk = true;
+  let leaving = false;
+  const now = () => perf ? monoBase + perf.now() + monoShift : Date.now();
   const models = new Map();
   const designs = ['scoreboard', 'chalk', 'swiss', 'classic'];
   const mineKey = 'famat-mat-timer-mydefaults';
@@ -37,7 +47,12 @@
   function cuesForNewRoom(id, custom, profile = settings.profile) {
     if (profile === 'mine' && myDefaults?.cues?.[id]) return normalizeCues(myDefaults.cues[id], id, custom);
     const cues = defaultCues(id, custom);
-    if (profile === 'legacy' && !id.startsWith('state-')) cues.marks = cues.marks.filter(m => legacyMarks.includes(m));
+    // T2 (Astra B18, review m3): Legacy = the original MAO Timers' four warnings (15 min, 5 min, 1 min, 15 s),
+    // each one wherever it fits the round. State 2027 presets are not in the original and keep their own.
+    if (profile === 'legacy' && !id.startsWith('state-')) {
+      const segment = makePreset(id, custom, cues).segment;
+      cues.marks = legacyMarks.filter(m => m < segment);
+    }
     return cues;
   }
 
@@ -95,12 +110,20 @@
     return text || fallback;
   };
 
+  // T2 (Astra B16): the lowest "Room N" nobody is using, so delete-then-add never makes two "Room 3".
+  function freeRoomName() {
+    const used = new Set(Array.from(models.values(), entry => entry.name.toLowerCase()));
+    let n = 1;
+    while (used.has('room ' + n)) n++;
+    return 'Room ' + n;
+  }
+
   function addRoom(saved = {}) {
     if (models.size >= maxRooms) return;
     const id = Object.hasOwn(titles, saved?.id) ? saved.id : 'team';
     const custom = saneCustom(saved?.custom);
     const number = nextRoomId++;
-    const name = cleanName(saved?.name, 'Room ' + (models.size + 1));
+    const name = cleanName(saved?.name, freeRoomName());
     const cuesBy = {};
     if (saved?.cues && typeof saved.cues === 'object') {
       for (const [preset, cues] of Object.entries(saved.cues)) {
@@ -165,7 +188,10 @@
 
   function saveSettings() {
     const rooms = Array.from(models.values(), ({ timer, custom, name, cuesBy }) => ({ id: timer.preset.id, custom, name, cues: cuesBy }));
-    try { localStorage.setItem(key, JSON.stringify({ ...settings, rooms })); } catch { /* Continue without storage. */ }
+    // T2 (Astra B20): remember whether saving worked, so the screen never says "Saved" when it was not.
+    try { localStorage.setItem(key, JSON.stringify({ ...settings, rooms })); storageOk = true; }
+    catch { storageOk = false; /* Continue without storage: settings last for this session only. */ }
+    return storageOk;
   }
 
   const setText = (node, value) => { if (node.textContent !== value) node.textContent = value; };
@@ -286,30 +312,102 @@
     el.classList.add('flash');
   }
 
-  // VISUAL FIRST. Every cue, audible or not, is shown here before any sound can start.
+  // ---------- Cues: the screen first, then (maybe) the speaker ----------
+  // Derek's rule: a sound never plays without its on-screen cue. showVisual() puts every cue on screen.
+  // playShown() is the only route to the speaker, and (T2, Astra B01) it checks that a person can really see
+  // the cue at that moment: the page is showing, and the cue strip is inside the window and not covered.
+  // If the strip on the stage is scrolled away or behind a dialog, the same cue is shown in a strip fixed to
+  // the top of the window. If neither can be seen (hidden tab), there is no sound.
+  const toast = document.createElement('div');
+  toast.id = 'cue-toast';
+  toast.className = 'cue-toast';
+  toast.setAttribute('aria-hidden', 'true');
+  let toastTimer = null;
+  const tileTimers = new Map();
+  const soundBlocks = [];
+
+  function onScreen(el) {
+    if (!el || !el.isConnected || document.visibilityState !== 'visible') return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2 || r.top < 0 || r.left < 0 ||
+      r.bottom > window.innerHeight || r.right > window.innerWidth) return false;
+    const style = getComputedStyle(el);
+    if (style.visibility !== 'visible' || style.display === 'none') return false;
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return Boolean(hit && (hit === el || el.contains(hit)));
+  }
+
+  function cueVisible(event) {
+    if (lastVisual !== event) return false;
+    const banner = $('cue-banner');
+    return (banner.classList.contains('show') && onScreen(banner)) ||
+      (toast.classList.contains('show') && onScreen(toast));
+  }
+
+  // T2 (Astra B06): a cue strip belongs to one room and one run. Switching room, Next, Redo, Reset, a new
+  // round type or deleting the room takes it down at once.
+  function hideCue() {
+    clearTimeout(bannerTimer);
+    clearTimeout(toastTimer);
+    $('cue-banner').classList.remove('show');
+    toast.classList.remove('show');
+    lastVisual = null;
+  }
+
   function showVisual(event, number = active) {
     const entry = models.get(number);
     cueLog.push({ room: number, label: event.label, kind: event.kind, audio: event.audio !== false, shownAt: now() });
     if (cueLog.length > 300) cueLog.shift();
-    if (entry) restartClass(entry.tile, 'cue-flash');
+    if (entry) {
+      restartClass(entry.tile, 'cue-flash');
+      // T2 (Astra B22): the tile highlight always ends, also when animations are switched off.
+      clearTimeout(tileTimers.get(number));
+      tileTimers.set(number, setTimeout(() => entry.tile.classList.remove('cue-flash'), 1500));
+    }
     if (number === active) {
+      const hold = event.kind === 'finish' ? 6000 : 2600;
       flash();
       const banner = $('cue-banner');
       banner.textContent = event.label;
       banner.dataset.visualOnly = String(event.audio === false);
       restartClass(banner, 'show');
       clearTimeout(bannerTimer);
-      bannerTimer = setTimeout(() => banner.classList.remove('show'), event.kind === 'finish' ? 6000 : 2600);
+      bannerTimer = setTimeout(() => banner.classList.remove('show'), hold);
+      clearTimeout(toastTimer);
+      toast.classList.remove('show');
+      if (document.visibilityState === 'visible' && !onScreen(banner)) {
+        const dialogs = document.querySelectorAll('dialog[open]');
+        const host = dialogs.length ? dialogs[dialogs.length - 1] : document.body;
+        if (toast.parentNode !== host) host.append(toast);
+        toast.textContent = event.label;
+        toast.dataset.visualOnly = String(event.audio === false);
+        toast.style.animationDuration = hold + 'ms';
+        restartClass(toast, 'show');
+        toastTimer = setTimeout(() => toast.classList.remove('show'), hold);
+      }
     }
     lastVisual = event;
   }
 
-  const spoken = event => ({ ...event, speech: settings.cueStyle === 'full' ? event.full || event.label : event.label });
+  const spoken = event => ({ ...event, speech: settings.cueStyle === 'full' ? event.full || event.label : event.say || event.label });
 
-  // The only route to the speaker. It refuses to sound a cue that was not just shown.
+  // The only route to the speaker. Returns -1 (and makes no sound) when the cue cannot be seen.
   function playShown(event, options) {
     if (lastVisual !== event) showVisual(event);
+    if (!cueVisible(event)) {
+      soundBlocks.push({ label: event.label, at: now(), why: document.visibilityState !== 'visible' ? 'page hidden' : 'cue not in view' });
+      if (soundBlocks.length > 100) soundBlocks.shift();
+      return -1;
+    }
     return audio.play(spoken(event), options);
+  }
+
+  // T2 (Astra B08): how late a cue may still be spoken. A countdown word belongs to its own second. A warning
+  // or "Begin" is wrong once it is 1.5 s old. "Time" is still worth hearing a little late, never minutes later.
+  const maxLate = event => event.kind === 'countdown' ? 900 : event.kind === 'finish' ? 10000 : 1500;
+
+  function noteMissed(event, late) {
+    missed = { label: event.label, late: Boolean(late), count: (missed?.count || 0) + 1 };
   }
 
   function announce(event) {
@@ -321,9 +419,8 @@
     const scheduled = event.scheduled ?? now();
     const play = () => {
       if (pendingCue === generation) pendingCue = null;
-      const fresh = event.kind === 'finish' || now() - scheduled <= 1500;
-      if (!fresh || generation !== audioDelivery || selected !== active || !audio.ready) return;
-      try { playShown(event); }
+      if (now() - scheduled > maxLate(event) || generation !== audioDelivery || selected !== active || !audio.ready) return;
+      try { if (playShown(event) === -1) noteMissed(event, false); }
       catch { audio.error = 'Audio interrupted. Visual cues are still active.'; renderAudio(); }
     };
     if (audio.ready) play();
@@ -334,15 +431,41 @@
   }
 
   // One clock drives the display. A late browser callback never moves a deadline.
-  // The core consumes every threshold. Only a current cue is audible after a gap.
+  // The core consumes every threshold. Only a current cue is audible after a gap; old ones are never replayed.
   function dispatch(events, time) {
     if (!events.length) return;
     retireSoundTest();
     const latest = events[events.length - 1];
-    if (latest.kind === 'finish' || time - latest.scheduled <= 1500) announce(latest);
+    // T2 (Astra B09, review m2): two warnings due at the same instant (Halfway and "Thirty seconds") are shown
+    // and spoken as one cue. If either is visual only, the pair is visual only.
+    const same = events.filter(e => e.kind === 'warning' && e.scheduled === latest.scheduled);
+    const event = latest.kind === 'warning' && same.length > 1 ? {
+      ...latest, label: same.map(e => e.label).join(' \u00b7 '), say: same.map(e => e.label).join('. '),
+      full: same.map(e => e.full).join(' '), audio: same.every(e => e.audio !== false)
+    } : latest;
+    if (time - event.scheduled <= maxLate(event)) announce(event);
+    else noteMissed(event, true);
+  }
+
+  function checkClock() {
+    if (!perf) return;
+    const rel = Date.now() - (monoBase + perf.now());
+    const jump = rel - lastRel;
+    lastRel = rel;
+    if (Math.abs(jump) < 2000) return; // Small corrections are ignored: the steady clock is the round clock.
+    // The wall clock ran ahead of the steady clock by seconds: the device slept (real time passed while this
+    // page stood still) or its clock was set forward. A sleeping laptop does not stop a round, so the round
+    // clock moves on by that much and the proctor is told. A clock set BACK never touches the round.
+    if (jump > 0) monoShift += jump;
+    if (Array.from(models.values()).some(({ timer }) => busy(timer))) {
+      clockNotice = jump > 0
+        ? 'This device slept or its clock jumped ahead ' + Math.round(jump / 1000) + ' s while a round was running. The round clock moved on by that much. Check the time.'
+        : 'This device\'s clock was set back ' + Math.round(-jump / 1000) + ' s. The round clock was not affected.';
+    }
   }
 
   function beat() {
+    checkClock();
     const time = now();
     for (const [number, { timer }] of models) {
       const events = timer.tick(time);
@@ -351,6 +474,21 @@
     }
     render(time);
     syncWake();
+    armPrecise(time);
+  }
+
+  // T2 (Astra B02): the regular beat runs every 100 ms, which could make "Time" or a warning up to 0.1 s late.
+  // When the selected room's next cue is close, one extra beat is set for that exact instant.
+  let preciseTimer = null;
+  function armPrecise(time) {
+    clearTimeout(preciseTimer);
+    preciseTimer = null;
+    const { timer } = room();
+    if (timer.state !== 'running') return;
+    const next = timer.preset.schedule[timer.cursor];
+    if (!next) return;
+    const due = timer.deadline - timer.preset.total * 1000 + next.at * 1000 - time;
+    if (due > 0 && due <= 250) preciseTimer = setTimeout(beat, Math.ceil(due));
   }
 
   function describe(p) {
@@ -455,9 +593,10 @@
     m60: 'FINAL MINUTE', m30: '30 SEC', m15: '15 SEC', countdown: 'FINAL SECONDS', halfway: 'HALFWAY' };
   const stageIcons = { early: '\u25d4', notice: '\u25d1', attention: '\u25d5', urgent: '\u25cf' };
   function stateTag(s) {
+    // T2 (Astra B11): a paused Ready countdown reads PAUSED, not READY.
+    if (s.state === 'paused') return ['paused', 'PAUSED', '\u2016'];
     if (s.preparing) return ['ready', 'READY', '\u25cb'];
     if (s.state === 'ready') return ['ready', 'READY', '\u25cb'];
-    if (s.state === 'paused') return ['paused', 'PAUSED', '\u2016'];
     if (s.state === 'stopped') return ['stopped', 'ENDED', '\u25a0'];
     if (s.state === 'finished') return ['finished', 'TIME', '\u25a0'];
     if (s.stage !== 'normal' && s.last && tagWords[s.last.key]) return [s.stage, tagWords[s.last.key], stageIcons[s.stage] || '\u25cf'];
@@ -468,7 +607,7 @@
   function renderRuler(p, s) {
     const seg = p.segment;
     const index = s.segment - 1;
-    const k = active + '|' + p.id + '|' + index + '|' + JSON.stringify(p.cues);
+    const k = active + '|' + p.id + '|' + p.total + '|' + index + '|' + JSON.stringify(p.cues);
     if (k !== rulerKey) {
       rulerKey = k;
       const start = index * seg;
@@ -479,12 +618,60 @@
         tick.className = 'tick';
         tick.dataset.stage = c.stage;
         tick.style.left = ((c.at - start) / seg * 100).toFixed(3) + '%';
+        tick.dataset.at = String(c.at - start);
         tick.title = c.label;
         return tick;
       }));
     }
     $('ruler-fill').style.width = (s.preparing || s.state === 'ready' ? 0 : Math.min(1, s.progress) * 100).toFixed(2) + '%';
+    // Design (Carbon): a warning tick lights up once the clock has passed it.
+    const into = s.preparing || s.state === 'ready' ? -1 : Math.min(1, s.progress) * seg;
+    for (const tick of $('ruler-ticks').children) {
+      const passed = String(Number(tick.dataset.at) <= into);
+      if (tick.dataset.passed !== passed) tick.dataset.passed = passed;
+    }
+    // Design (Astra, Carbon): one block per minute or round of this question, the current one marked.
+    const pips = $('pips');
+    const wanted = p.count > 1 && p.count <= 12 ? p.count : 0;
+    if (pips.childElementCount !== wanted) pips.replaceChildren(...Array.from({ length: wanted }, () => document.createElement('span')));
+    if (pips.hidden !== !wanted) pips.hidden = !wanted;
+    const done = s.state === 'finished';
+    Array.from(pips.children).forEach((pip, i) => {
+      const on = done || i < index ? 'done' : i === index && s.state !== 'ready' && !s.preparing ? 'now' : 'todo';
+      if (pip.dataset.on !== on) pip.dataset.on = on;
+    });
   }
+
+  // Design (Astra I02): say the timing recipe in words, so a substitute proctor does not mistake the
+  // one-minute clock for the whole question.
+  function recipe(p) {
+    const each = useDuration(p.segment);
+    const units = p.unit ? p.unit.toLowerCase() + 's' : '';
+    if (p.id === stateRelays) return 'Practice + ' + (p.questions - 1) + ' counted rounds, ' + useDuration(p.total) + ' each';
+    if (p.questions && p.count > 1) return p.questions + ' questions, ' + useDuration(p.total) + ' each \u00b7 the clock shows ' + p.count + ' ' + units + ' of ' + each;
+    if (p.questions) return p.questions + ' questions, ' + useDuration(p.total) + ' each';
+    if (p.id === 'continuous') return 'Practice \u00b7 repeating ' + units + ' of ' + each;
+    if (p.count > 1) return p.count + ' ' + units + ' of ' + each + ', no break';
+    return useDuration(p.total) + ' on one clock';
+  }
+
+  function renderProctorNote() {
+    const lines = [];
+    if (clockNotice) lines.push(clockNotice);
+    if (missed) lines.push((missed.late
+      ? 'Not announced, because this page was not running on time (hidden tab or sleeping device): '
+      : 'Shown without sound, because the on-screen cue could not be seen (page hidden or covered): ') + missed.label +
+      (missed.count > 1 ? ' (and ' + (missed.count - 1) + ' before it)' : '') + '.');
+    if (shouldHold() && wakeAvailable() && ['denied', 'released'].includes(wakeAttempt?.state)) {
+      lines.push('The screen may go to sleep: the browser did not keep it awake. Tap anywhere to try again.');
+    }
+    if (!storageOk) lines.push('This browser is not saving settings, so they last only until this page closes. Use Settings, Export settings file.');
+    const text = lines.join(' ');
+    const box = $('proctor-note');
+    if (box.hidden !== !text) box.hidden = !text;
+    setText($('proctor-note-text'), text);
+  }
+  $('proctor-note-dismiss').addEventListener('click', () => { clockNotice = null; missed = null; render(); });
 
   // ---------- Notifications (per room, per round type) ----------
   function cueEnabled(p, row) {
@@ -495,18 +682,23 @@
 
   function applyCues(entry, cues) {
     const p = entry.timer.preset;
+    // T2 (Astra B21): the list is rebuilt after a change, so put keyboard focus back on the same control.
+    const focused = document.activeElement;
+    const focusKey = focused?.closest?.('#notify-list li')?.dataset.key;
+    const focusSelect = focused?.tagName === 'SELECT';
     const clean = normalizeCues(cues, p.id, entry.custom);
     entry.cuesBy[p.id] = clean;
     entry.timer.setPreset(makePreset(p.id, entry.custom, clean));
     queueKey = '';
     saveSettings();
     render();
+    if (focusKey) $('notify-list').querySelector('li[data-key="' + focusKey + '"] ' + (focusSelect ? 'select' : 'input'))?.focus();
   }
 
   function renderNotify() {
     const entry = room();
     const p = entry.timer.preset;
-    const k = active + '|' + p.id + '|' + JSON.stringify(p.cues);
+    const k = active + '|' + p.id + '|' + p.total + '|' + JSON.stringify(p.cues);
     setText($('notify-room'), entry.name);
     if (k === notifyKey) return;
     notifyKey = k;
@@ -557,7 +749,8 @@
   $('notify-all-audio').addEventListener('click', () => setAllVisual(false));
   $('notify-defaults').addEventListener('click', () => {
     const entry = room();
-    applyCues(entry, defaultCues(entry.timer.preset.id, entry.custom));
+    // Defaults = what the chosen profile gives a new room (Recommended, Legacy or My defaults).
+    applyCues(entry, cuesForNewRoom(entry.timer.preset.id, entry.custom));
   });
 
   function render(time = now()) {
@@ -566,7 +759,7 @@
       const { timer, button, digits, line, audioScope, description, label: nameButton, remove } = entry;
       const selected = number === active;
       const s = timer.snapshot(time);
-      const label = s.last && ['warning', 'finish', 'countdown'].includes(s.last.kind)
+      const label = s.last && ['warning', 'finish', 'countdown', 'boundary'].includes(s.last.kind)
         ? s.last.label : ({ ready: timer.preset.title, preparing: 'Ready', running: timer.preset.title,
           paused: 'Paused', stopped: 'Ended early', finished: 'Time' })[s.state];
       if (button.dataset.state !== s.state) button.dataset.state = s.state;
@@ -579,7 +772,8 @@
       if (nameButton.isConnected) setText(nameButton, entry.name);
       remove.setAttribute('aria-label', 'Delete ' + entry.name);
       remove.disabled = roomCount <= 1;
-      setText(digits, format(s.remaining));
+      // T2 (Carbon 8): the room tile shows the same reading as the main clock (this minute, or the countdown).
+      setText(digits, s.preparing ? String(Math.max(1, Math.ceil(s.readyMs / 1000))) : format(s.segmentRemaining));
       setText(line, s.state === 'paused' ? 'Paused' : label);
       const scope = selected ? 'Selected \u00b7 Audio eligible' : live(s) ? 'Visual cues only' : '';
       if (audioScope.hidden !== !scope) audioScope.hidden = !scope;
@@ -599,6 +793,9 @@
     $('stage').dataset.state = s.state;
     setText($('room-name'), entry.name.toUpperCase());
     setText($('mode-name'), p.title);
+    setText($('recipe'), recipe(p));
+    const silent = settings.muted || !settings.volume;
+    if ($('muted-flag').hidden !== !silent) $('muted-flag').hidden = !silent;
     // No state is shown by color alone: a text tag and a shape icon always name it.
     const [tag, tagText, icon] = stateTag(s);
     const tagEl = $('state-tag');
@@ -619,7 +816,8 @@
     setText($('digits'), digits);
     $('digits').classList.toggle('long', digits.length > 5);
     $('digits').classList.toggle('lead', s.preparing);
-    setText($('clock-label'), s.preparing ? 'Ready \u2014 starts in' : p.unit ? 'Time in this ' + p.unit.toLowerCase() : 'Time on the clock');
+    setText($('clock-label'), s.preparing ? (s.state === 'paused' ? 'Countdown paused' : 'Ready \u2014 starts in') :
+      p.unit ? 'Time in this ' + p.unit.toLowerCase() : 'Time on the clock');
     // Read the same state and segment as the clock, regardless of cue delivery.
     setText($('scoring-window'), scoringWindowText(p, s));
     setText($('relays-landmarks'), relays ? relayLandmarksText(p, s, slot) : '');
@@ -628,7 +826,8 @@
     setText($('overall'), p.unit ? format(s.remaining) + ' ' + (p.questions ? 'in this question' : 'overall') : '');
     $('progress').value = s.progress;
     const note = s.state === 'paused' ? 'Paused' : s.state === 'stopped'
-      ? (relays ? relaySlotName(s.question) : 'Question') + ' ended early' : s.last?.label || 'Ready to start';
+      ? (relays ? relaySlotName(s.question) : 'Question') + ' ended early'
+      : s.last?.label || (s.state === 'running' ? 'Running' : 'Ready to start');
     setText($('cue-text'), finalQuestion ? note + (relays ? ' \u00b7 Final round' : ' \u00b7 Last question') : note);
     renderSoundTest();
     const startLabel = {
@@ -671,17 +870,20 @@
     $('custom-open').disabled = live(s);
     $('add-room').disabled = models.size >= maxRooms;
     setText($('summary'), describe(p));
-    setText($('queue-label'), relays ? 'Slot time at each cue' :
-      p.questions ? 'Question time at each cue' : 'Clock time at each cue');
+    setText($('queue-label'), 'Clock reading at each cue');
     const nextKey = active + '|' + p.id + '|' + p.total + '|' + s.upcoming.map(event => event.at + event.label + event.audio).join('|');
     if (nextKey !== queueKey) {
       queueKey = nextKey;
       $('queue').replaceChildren(...s.upcoming.map(event => {
         const li = document.createElement('li');
         const stamp = document.createElement('time');
-        const remainingAtCue = p.total - event.at;
+        // T2 (Carbon 9, Astra I05): show what the main clock will read at the cue. The clock counts each
+        // minute or round, so "Min 1 . 00:15" instead of the old whole-question "03:15".
+        const index = Math.min(p.count - 1, Math.floor(event.at / p.segment));
+        const remainingAtCue = event.kind === 'finish' ? 0 : p.segment - (event.at - index * p.segment);
         stamp.dateTime = 'PT' + remainingAtCue + 'S';
-        stamp.textContent = useDuration(remainingAtCue);
+        stamp.textContent = (p.count > 1 ? (p.unit === 'Minute' ? 'Min' : p.unit) + ' ' + (index + 1) + ' \u00b7 ' : '') +
+          useDuration(remainingAtCue);
         const caption = document.createElement('span');
         caption.textContent = event.label + (event.audio === false ? ' (visual only)' : '');
         li.append(stamp, caption);
@@ -690,6 +892,12 @@
       $('no-queue').hidden = Boolean(s.upcoming.length);
     }
     renderNotify();
+    renderProctorNote();
+    // Design (Astra): say each state once. When the badge would repeat the tag (READY / Ready), it stays for
+    // screen readers but is not drawn.
+    const badge = $('status');
+    const repeats = badge.textContent.trim().toLowerCase() === $('state-tag-text').textContent.trim().toLowerCase();
+    if (badge.classList.contains('same-as-tag') !== repeats) badge.classList.toggle('same-as-tag', repeats);
     if (repairStartFocus) repairTerminalFocus(start);
   }
 
@@ -700,7 +908,10 @@
       endContext++;
       cancelSound();
       // Settle cues due through the switch while the incoming room is still inactive.
-      models.get(number).timer.tick(time);
+      const due = models.get(number).timer.tick(time);
+      hideCue(); // T2 (Astra B06): the old room's cue must not sit over the new room.
+      // T2 (Carbon 10): a cue that came due at the switch still flashes on that room's tile (no sound).
+      if (due.length) showVisual(due[due.length - 1], number);
       active = number;
     }
     render(time);
@@ -743,7 +954,7 @@
   function removeRoom(number) {
     const entry = models.get(number);
     if (!entry || models.size <= 1) return;
-    if (number === active) cancelSound();
+    if (number === active) { cancelSound(); hideCue(); }
     entry.tile.remove();
     models.delete(number);
     if (number === active) {
@@ -760,7 +971,10 @@
     const entry = models.get(number);
     if (!entry || models.size <= 1) return;
     if (live(entry.timer)) {
-      showConfirm('Delete ' + entry.name + '?', 'Its timer is running. Deleting the room stops it.', 'Delete room',
+      // Review S2: say what is really happening. Paused rooms still ask (a paused clock can hold an hour of work).
+      const what = entry.timer.state === 'paused' ? 'Its timer is paused with time still on the clock.' :
+        entry.timer.state === 'preparing' ? 'Its Ready countdown is running.' : 'Its timer is running.';
+      showConfirm('Delete ' + entry.name + '?', what + ' Deleting the room stops it.', 'Delete room',
         () => removeRoom(number));
     } else removeRoom(number);
   }
@@ -779,14 +993,18 @@
     const time = now();
     if (timer.state === 'ready' && timer.preset.questions) endContext++;
     retireSoundTest();
-    if (timer.state === 'ready') dispatch(timer.start(time, settings.leadIn), time);
-    else if (busy(timer)) {
+    if (timer.state === 'ready') {
+      missed = null;
+      clockNotice = null;
+      dispatch(timer.start(time, settings.leadIn), time);
+    } else if (busy(timer)) {
       const due = timer.pause(time);
       // The core may settle natural expiry instead of taking a Pause.
-      if (timer.state === 'paused') cancelSound();
-      dispatch(due, time);
+      // T2 (Astra B10): a Pause that lands on the deadline must not announce "Begin" into a paused room.
+      if (timer.state === 'paused') { cancelSound(); hideCue(); }
+      else dispatch(due, time);
     } else if (timer.state === 'paused') timer.resume(time);
-    else if (timer.preset.questions) timer.next();
+    else if (timer.preset.questions) { timer.next(); hideCue(); }
     else {
       timer.reset();
       dispatch(timer.start(time, settings.leadIn), time);
@@ -971,6 +1189,7 @@
 
   function stopQuestion(timer, time, due) {
     cancelSound();
+    hideCue();
     dispatch(due.concat(timer.stop(time)), time);
     beat();
   }
@@ -1045,6 +1264,7 @@
   });
   $('redo').addEventListener('click', () => {
     cancelSound();
+    hideCue();
     room().timer.redo();
     beat();
     $('start').focus();
@@ -1068,6 +1288,7 @@
       timer.preset.questions ? 'This returns the room to question 1.' : 'This restores the starting duration.',
       'Reset timer', () => {
         cancelSound();
+        hideCue();
         timer.reset();
         beat();
         $('start').focus();
@@ -1090,6 +1311,7 @@
 
   function setPreset(id) {
     cancelSound();
+    hideCue();
     const entry = room();
     // Each round type remembers this room's own notification choices.
     const cues = entry.cuesBy[id] || cuesForNewRoom(id, entry.custom);
@@ -1123,7 +1345,9 @@
     try { makePreset('custom', { total, marks }); }
     catch (error) { setText($('custom-error'), error.message); return; }
     room().custom = { total, marks };
-    delete room().cuesBy.custom; // New custom warnings become the custom defaults.
+    // T2 (Astra B17): the new warnings replace the old ones, and this room's other choices for Custom
+    // (visual only, countdown, halfway) are kept instead of being thrown away.
+    room().cuesBy.custom = normalizeCues({ ...(room().cuesBy.custom || {}), marks }, 'custom', { total, marks });
     $('custom').close();
     setPreset('custom');
   });
@@ -1155,8 +1379,8 @@
       if (now() - requested > 1500 || !audio.ready) return setStatus('No sample played. Try Test sound again.');
       try {
         sampleOwnsAudio = true;
-        playShown({ tone: 'test', label: 'Sound test', full: 'Sound test.', kind: 'test' });
-        setStatus('Sample requested. Confirm you heard it.');
+        const played = playShown({ tone: 'test', label: 'Sound test', full: 'Sound test.', kind: 'test' });
+        setStatus(played === -1 ? 'No sample played. Its on-screen cue is not in view.' : 'Sample requested. Confirm you heard it.');
       } catch {
         retireSoundTest();
         currentTest = test;
@@ -1179,6 +1403,12 @@
     if (pendingConfirm?.atSubmit && event.target.closest?.('dialog') === confirmDialog) return;
     if (event.target?.closest?.('#test-sound') && live(room().timer)) return;
     if (event.isTrusted && !audio.ready) audio.unlock();
+    // T2 (Astra B15, Carbon 12): a screen wake lock the browser refused or dropped is asked for again on the
+    // proctor's next tap, instead of staying off for the rest of the round.
+    if (event.isTrusted && wakeAttempt && ['denied', 'released'].includes(wakeAttempt.state) && shouldHold()) {
+      wakeAttempt = null;
+      syncWake();
+    }
   }, true);
 
   // ---------- Audio options ----------
@@ -1194,13 +1424,16 @@
     const status = $('preview-status');
     if (live(room().timer)) return setText(status, 'Previews are off while this room\'s clock is live.');
     if (settings.muted || !settings.volume) return setText(status, 'Audio is muted or at zero volume.');
+    if (options.voice === false && settings.sound === 'none') return setText(status, 'Voice only has no tone. Choose a sound to preview it.');
     const go = () => {
+      // T2 (Astra B14): check again when the sound is ready. A preview never talks over a clock that has started.
+      if (live(room().timer)) return setText(status, 'Previews are off while this room\'s clock is live.');
       if (!audio.ready) return setText(status, 'Browser audio is not ready. Try again.');
       if (timerCueHasChannel()) return setText(status, 'A timer cue is playing. Try again.');
       try {
         sampleOwnsAudio = true;
-        playShown(event, options);
-        setText(status, 'Playing ' + what + '.');
+        const played = playShown(event, options);
+        setText(status, played === -1 ? 'Not played: its on-screen cue is not in view.' : 'Playing ' + what + '.');
       } catch { setText(status, 'Could not play the preview.'); }
     };
     if (audio.ready) go();
@@ -1262,18 +1495,30 @@
     if (!source) return;
     for (const k of profileKeys) if (Object.hasOwn(source, k)) settings[k] = source[k];
     if (name !== 'mine') { settings.voiceURI = ''; settings.contrast = false; }
+    const previous = settings.profile;
     settings.profile = name;
-    // Every room takes the profile's notification choices; each room can be changed again afterwards.
+    // T2 (Astra B04): a profile sets the shared options and what NEW rooms start with. A room follows the
+    // new profile only if it is idle and its choices were never changed from the old profile's. A room that
+    // is running or paused, or that a proctor set up by hand (for example All visual only), is left alone,
+    // and choices saved for a room's other round types are never thrown away.
+    let followed = 0;
+    let kept = 0;
     for (const entry of models.values()) {
       const p = entry.timer.preset;
-      entry.cuesBy = { [p.id]: cuesForNewRoom(p.id, entry.custom, name) };
+      const untouched = JSON.stringify(normalizeCues(entry.cuesBy[p.id], p.id, entry.custom)) ===
+        JSON.stringify(normalizeCues(cuesForNewRoom(p.id, entry.custom, previous), p.id, entry.custom));
+      if (live(entry.timer) || !untouched) { kept++; continue; }
+      entry.cuesBy[p.id] = cuesForNewRoom(p.id, entry.custom, name);
       entry.timer.setPreset(makePreset(p.id, entry.custom, entry.cuesBy[p.id]));
+      followed++;
     }
     notifyKey = queueKey = rulerKey = '';
     applySettings();
     saveSettings();
     render();
-    setText($('profile-status'), 'Using the ' + ({ recommended: 'Recommended', legacy: 'Legacy (MAO Timers)', mine: 'My defaults' })[name] + ' profile.');
+    setText($('profile-status'), 'Using the ' + ({ recommended: 'Recommended', legacy: 'Legacy (MAO Timers)', mine: 'My defaults' })[name] +
+      ' profile for sound, look and new rooms.' + (kept ? ' ' + kept + ' room' + (kept === 1 ? ' keeps its' : 's keep their') +
+      ' own notification choices (in use, or set by hand). Use Notifications, Defaults in a room to reset it.' : ''));
   }
   for (const radio of document.querySelectorAll('[name=profile]')) {
     radio.addEventListener('change', () => { if (radio.checked) applyProfile(radio.value); });
@@ -1283,11 +1528,14 @@
     const snapshot = {};
     for (const k of profileKeys) snapshot[k] = settings[k];
     myDefaults = { saved: new Date().toISOString(), settings: snapshot, cues: { ...room().cuesBy } };
-    try { localStorage.setItem(mineKey, JSON.stringify(myDefaults)); } catch { /* Kept for this session only. */ }
+    let stored = true;
+    try { localStorage.setItem(mineKey, JSON.stringify(myDefaults)); } catch { stored = false; }
     settings.profile = 'mine';
     applySettings();
-    saveSettings();
-    setText($('profile-status'), 'Saved. New rooms now start from My defaults.');
+    stored = saveSettings() && stored;
+    // T2 (Astra B20): only say "Saved" when the browser really kept it.
+    setText($('profile-status'), stored ? 'Saved. New rooms now start from My defaults.' :
+      'Kept for this session only: this browser is not storing settings. Use Export settings file to keep them.');
   });
 
   function exportData() {
@@ -1310,17 +1558,58 @@
   });
   $('import-settings').addEventListener('click', () => $('import-file').click());
 
-  // Returns an error message, or '' when the data was applied (the page then reloads with it).
+  // T2 (Astra B19): check a settings file before anything is written. Returns an error message or ''.
+  function checkImport(data) {
+    if (!data || typeof data !== 'object' || data.format !== 'mu-alpha-theta-timer-settings' ||
+      typeof data.settings !== 'object' || !data.settings) return 'That file is not a Mu Alpha Theta Timer settings file.';
+    if (data.version !== undefined && data.version !== 2) return 'That settings file is from a different version of the timer.';
+    const rooms = data.settings.rooms;
+    if (rooms !== undefined && (!Array.isArray(rooms) || rooms.length > maxRooms ||
+      !rooms.every(r => r && typeof r === 'object' && Object.hasOwn(titles, r.id)))) return 'That settings file has rooms this timer cannot use.';
+    if (data.myDefaults != null && typeof data.myDefaults !== 'object') return 'That settings file is damaged.';
+    return '';
+  }
+
+  // Applies a checked file. Both stored records are replaced together or not at all, then the page reloads.
+  // Returns an error message, or '' when the data was applied.
   function importData(data) {
-    if (!data || data.format !== 'mu-alpha-theta-timer-settings' || typeof data.settings !== 'object' || !data.settings) {
-      return 'That file is not a Mu Alpha Theta Timer settings file.';
-    }
+    const problem = checkImport(data);
+    if (problem) return problem;
+    let before = null;
     try {
+      before = [localStorage.getItem(key), localStorage.getItem(mineKey)];
       localStorage.setItem(key, JSON.stringify(data.settings));
       if (data.myDefaults) localStorage.setItem(mineKey, JSON.stringify(data.myDefaults));
-    } catch { return 'Settings could not be stored in this browser.'; }
+      else localStorage.removeItem(mineKey);
+    } catch {
+      try {
+        if (before) [key, mineKey].forEach((k, i) => before[i] === null ? localStorage.removeItem(k) : localStorage.setItem(k, before[i]));
+      } catch { /* Nothing more can be done. */ }
+      return 'Settings could not be stored in this browser, so nothing was changed.';
+    }
+    leaving = true;
     location.reload();
     return '';
+  }
+
+  // T2 (Astra B03): importing replaces every room, so it always asks first, and it says plainly when
+  // running or paused clocks would be lost. Nothing changes until the proctor confirms.
+  function requestImport(data) {
+    const problem = checkImport(data);
+    if (problem) return setText($('profile-status'), problem);
+    if (pendingConfirm || confirmDialog.open) return setText($('profile-status'), 'Answer the open question first, then import again.');
+    const lost = Array.from(models.values()).filter(({ timer }) => live(timer));
+    const count = Array.isArray(data.settings.rooms) ? data.settings.rooms.length : 1;
+    const warning = lost.length ? 'WARNING: ' + lost.map(entry => entry.name).join(', ') +
+      (lost.length === 1 ? ' has a clock' : ' have clocks') + ' running or paused. Importing stops and clears ' +
+      (lost.length === 1 ? 'it' : 'them') + '. ' : '';
+    showConfirm(lost.length ? 'Import and stop ' + lost.length + ' clock' + (lost.length === 1 ? '' : 's') + '?' : 'Import settings file?',
+      warning + 'This replaces all rooms and settings on this computer with the ' + count + ' room' +
+      (count === 1 ? '' : 's') + ' and settings in the file.',
+      lost.length ? 'Stop clocks and import' : 'Import', () => {
+        const error = importData(data);
+        if (error) setText($('profile-status'), error);
+      });
   }
   $('import-file').addEventListener('change', async event => {
     const file = event.target.files?.[0];
@@ -1328,8 +1617,7 @@
     if (!file) return;
     let data = null;
     try { data = JSON.parse(await file.text()); } catch { /* Reported below. */ }
-    const error = importData(data);
-    if (error) setText($('profile-status'), error);
+    requestImport(data);
   });
 
   function wakeAvailable() {
@@ -1535,6 +1823,20 @@
     else if (k === 'm') toggleMute();
   });
 
+  // T2 (Carbon 7): a reload or closed tab would wipe a live round, so the browser asks first.
+  window.addEventListener('beforeunload', event => {
+    if (leaving || !Array.from(models.values()).some(({ timer }) => live(timer))) return;
+    event.preventDefault();
+    event.returnValue = '';
+  });
+  // T2 (Carbon 4): iPad can suspend audio while the page is away. Ask for it back on return.
+  document.addEventListener('visibilitychange', () => {
+    try {
+      if (document.visibilityState === 'visible' && audio.context && audio.context.state !== 'running') {
+        audio.context.resume().catch(() => {});
+      }
+    } catch { /* Audio stays off until the next tap. */ }
+  });
   document.addEventListener('visibilitychange', beat);
   window.addEventListener('pageshow', beat);
   window.addEventListener('beforeinstallprompt', event => {
@@ -1564,7 +1866,10 @@
   window.MATTimerDebug = Object.freeze({
     cueLog, settings, rooms: () => Array.from(models, ([id, e]) => ({ id, name: e.name, preset: e.timer.preset.id,
       state: e.timer.state, cues: e.timer.preset.cues, schedule: e.timer.preset.schedule })),
-    active: () => active, exportData, importData, myDefaults: () => myDefaults
+    active: () => active, exportData, importData, myDefaults: () => myDefaults,
+    // T2 hooks for the tests.
+    audio, soundBlocks, now, checkImport, requestImport, onScreen, missed: () => missed,
+    clockNotice: () => clockNotice, timer: number => models.get(number ?? active)?.timer
   });
 
   applySettings();

@@ -45,19 +45,20 @@
       <section class="main-column" aria-labelledby="mode-name">
         <div id="stage" class="stage" data-stage="normal" data-state="ready">
           <div class="stage-top">
-            <div><button id="room-name" class="eyebrow stage-room" type="button" title="Rename this room">ROOM 1</button><h2 id="mode-name">Team</h2></div>
-            <div class="stage-flags"><span id="state-tag" class="state-tag" data-tag="ready"><span class="tag-icon" aria-hidden="true">&#9675;</span><span id="state-tag-text">READY</span></span>
+            <div><button id="room-name" class="eyebrow stage-room" type="button" title="Rename this room">ROOM 1</button><h2 id="mode-name">Team</h2><p id="recipe" class="recipe"></p></div>
+            <div class="stage-flags"><span id="muted-flag" class="state-tag muted-flag" hidden>AUDIO MUTED</span><span id="state-tag" class="state-tag" data-tag="ready"><span class="tag-icon" aria-hidden="true">&#9675;</span><span id="state-tag-text">READY</span></span>
             <span id="status" class="badge" role="status">Ready</span></div>
           </div>
+          <div class="cue-row"><div id="cue-banner" class="cue-banner" aria-hidden="true"></div></div>
           <div class="clock">
             <p id="counter" class="counter"></p>
+            <div id="pips" class="pips" aria-hidden="true" hidden></div>
             <div id="digits" class="digits" role="timer" aria-live="off">01:00</div>
             <p id="clock-label" class="clock-label">Time in this minute</p>
             <div id="ruler" class="ruler" aria-hidden="true"><div id="ruler-fill" class="ruler-fill"></div><div id="ruler-ticks" class="ruler-ticks"></div></div>
             <p id="scoring-window" class="counter" hidden></p>
             <p id="relays-landmarks" class="counter" hidden></p>
           </div>
-          <div id="cue-banner" class="cue-banner" aria-hidden="true"></div>
           <div class="stage-bottom">
             <div class="progress-label"><span id="progress-name">Minute progress</span><span id="overall"></span></div>
             <progress id="progress" max="1" value="0" aria-labelledby="progress-name"></progress>
@@ -70,6 +71,7 @@
           <button id="redo" type="button" hidden>Redo last question</button>
           <button id="reset" type="button" disabled>Reset</button>
         </div>
+        <div id="proctor-note" class="proctor-note" hidden><span id="proctor-note-text" role="status"></span><button id="proctor-note-dismiss" type="button">Dismiss</button></div>
       </section>
 
       <aside class="rail" aria-label="Proctor controls">
@@ -92,7 +94,7 @@
         </section>
         <section class="panel cues">
           <h2>Upcoming cues</h2>
-          <p id="queue-label" class="muted">Question time left at each cue</p>
+          <p id="queue-label" class="muted">Clock reading at each cue</p>
           <ol id="queue"></ol>
           <p id="no-queue" class="muted" hidden>No more cues for this run.</p>
         </section>
@@ -125,7 +127,7 @@
           <button id="import-settings" type="button">Import settings file</button>
           <input id="import-file" type="file" accept=".json,application/json" hidden>
         </div>
-        <p id="profile-status" class="muted" role="status">New rooms start from the chosen profile. Each room can still be changed.</p>
+        <p id="profile-status" class="muted" role="status">New rooms start from the chosen profile. Rooms in use, or set up by hand, keep their own notification choices.</p>
       </fieldset>
       <label class="field-label" for="theme">Look</label>
       <select id="theme"><option value="scoreboard">Scoreboard (default)</option><option value="chalk">Chalk &amp; Graph Paper</option><option value="swiss">Swiss Precision</option><option value="classic">Classic (MAO Timers)</option></select>
@@ -157,7 +159,7 @@
       <label class="field-label" for="volume">Volume <output id="volume-value" for="volume">75%</output></label>
       <input id="volume" type="range" min="0" max="100" value="75">
       <p id="preview-status" class="muted" role="status"></p>
-      <p class="muted">Every cue always shows on screen. Sounds are made by the browser, so they work offline.</p>
+      <p class="muted">Every cue always shows on screen, and a sound plays only while its cue can be seen (never while this page is hidden). "Begin" and "Time" are spoken on the clock instant. Sounds are made by the browser, so they work offline.</p>
       <div class="dialog-actions"><button class="primary">Done</button></div>
     </form>
   </dialog>

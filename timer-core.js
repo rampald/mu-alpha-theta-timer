@@ -212,6 +212,16 @@
       this.elapsed = 0;
       this.stage = 'normal';
       this.leadMs = 0;
+      this.segIndex = 0;
+    }
+
+    // T2 (Astra B05, Carbon 14): every new minute or round starts clean, whether or not its boundary cue is
+    // switched on. Without this an old "15 SEC" warning stayed on screen through the next minute.
+    enterSegment(index) {
+      if (index <= this.segIndex) return;
+      this.segIndex = index;
+      this.stage = 'normal';
+      this.last = null;
     }
 
     // Change notification choices without touching the clock. Cues already passed stay passed.
@@ -247,8 +257,9 @@
         this.state = 'preparing';
         this.leadMs = seconds * 1000;
         this.deadline = now + this.leadMs;
-        const prefix = this.preset.questions && this.preset.id !== stateRelays ? 'Question ' + this.question + '. ' : '';
-        this.emit(cue(0, 'ready', prefix + 'Ready', 'normal', 'ready', 'begin', prefix + 'Ready.', this.preset.beginAudio), now, events);
+        // T2 (Astra B02, Carbon 6): the cue is only "Ready." The question number stays on the screen counter;
+        // "Question 15. Ready" was long enough to run into "Begin".
+        this.emit(cue(0, 'ready', 'Ready', 'normal', 'ready', 'begin', 'Ready.', this.preset.beginAudio), now, events);
       } else this.begin(now, events);
       return events;
     }
@@ -260,10 +271,14 @@
       const { total, schedule } = this.preset;
       const origin = this.deadline - total * 1000;
       this.elapsed = Math.max(this.elapsed, Math.min(total * 1000, now - origin));
+      const segMs = this.preset.segment * 1000;
+      const lastSeg = this.preset.count - 1;
       while (this.cursor < schedule.length && schedule[this.cursor].at * 1000 <= this.elapsed) {
         const event = schedule[this.cursor++];
+        this.enterSegment(Math.min(lastSeg, Math.floor(event.at * 1000 / segMs)));
         this.emit(event, origin + event.at * 1000, events);
       }
+      this.enterSegment(Math.min(lastSeg, Math.floor(this.elapsed / segMs)));
       if (this.elapsed === total * 1000) this.state = 'finished';
       return events;
     }

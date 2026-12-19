@@ -28,6 +28,22 @@ class RoomAudio {
     this.style = 'chime';
     this.speechTimer = null;
     this.error = '';
+    this.primed = false;
+  }
+
+  // T2 (Carbon 4): iPad Safari only lets speech start later (at a warning) if speech was first used inside a
+  // tap. One silent utterance on the first tap does that. Also ask iOS to treat this as playback audio.
+  primeSpeech() {
+    if (this.primed) return;
+    this.primed = true;
+    try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch { /* Not supported. */ }
+    try {
+      if (window.speechSynthesis && typeof SpeechSynthesisUtterance === 'function') {
+        const quiet = new SpeechSynthesisUtterance(' ');
+        quiet.volume = 0;
+        window.speechSynthesis.speak(quiet);
+      }
+    } catch { /* Tones and the visual cue still work. */ }
   }
 
   get ready() {
@@ -49,6 +65,7 @@ class RoomAudio {
         this.context.addEventListener('statechange', this.onChange);
         this.applyVolume();
       }
+      this.primeSpeech();
       if (!this.ready && !this.pending) this.pending = this.context.resume().then(() => {
         this.error = '';
         this.onChange();
@@ -88,14 +105,17 @@ class RoomAudio {
   }
 
   pickVoice() {
-    const all = this.voices();
+    const online = typeof navigator === 'undefined' || navigator.onLine !== false;
+    let all = this.voices();
+    // T2 (Astra B12): offline, a network voice cannot speak. Use only voices installed on this device,
+    // even if a network voice was chosen earlier.
+    if (!online && all.some(v => v.localService)) all = all.filter(v => v.localService);
     if (this.voiceURI) {
       const chosen = all.find(v => v.voiceURI === this.voiceURI);
       if (chosen) return chosen;
     }
     const english = all.filter(v => /^en([-_]|$)/i.test(v.lang));
     if (!english.length) return null;
-    const online = typeof navigator === 'undefined' || navigator.onLine !== false;
     return english.slice().sort((a, b) => RoomAudio.score(b, online) - RoomAudio.score(a, online))[0];
   }
 
@@ -104,9 +124,11 @@ class RoomAudio {
 
   cancel() {
     clearTimeout(this.speechTimer);
-    if (this.voice || this.speechTimer !== null) {
-      try { window.speechSynthesis?.cancel(); } catch { /* No speech engine. */ }
-    }
+    try {
+      const engine = window.speechSynthesis;
+      // Only cancel when something is queued: an idle cancel() right before speak() can stall Chromium speech.
+      if (engine && (engine.speaking || engine.pending)) engine.cancel();
+    } catch { /* No speech engine. */ }
     this.speechTimer = null;
     for (const node of this.nodes) {
       try { node.stop(); } catch { /* This one has already ended. */ }
@@ -147,11 +169,27 @@ class RoomAudio {
     }
   }
 
+  // T2 (Astra B02, Carbon 6, review m1): milliseconds between the first tone and the first spoken word.
+  // "Ready", "Begin", "Time" and countdown words are never delayed: the word starts with the flash, on the
+  // clock instant, and the tone plays quietly under it. Other warnings keep tone-then-voice.
+  static speechDelay(tone, style) {
+    if (style === 'none' || ['ready', 'begin', 'finish', 'tick'].includes(tone)) return 0;
+    const gap = style === 'bell' ? 0.22 : style === 'beep' ? 0.16 : 0.18;
+    return Math.round((RoomAudio.motif(tone).length - 1) * gap * 1000 + 160);
+  }
+
   // event: { tone, label, speech }. Returns the delay before speech starts (ms).
   play(event, options = {}) {
     this.cancel();
     if (!this.ready || this.muted || !this.volume) return 0;
-    const style = options.style || this.style;
+    let style = options.style || this.style;
+    const speak = options.voice ?? this.voice;
+    const text = event.speech ?? event.label;
+    const canSpeak = Boolean(speak && text && typeof SpeechSynthesisUtterance === 'function' && window.speechSynthesis);
+    // T2 (Astra B13): "Voice only" with no usable speech would be silence, so the soft chime plays instead.
+    if (style === 'none' && !canSpeak && options.voice !== false) style = 'chime';
+    const delay = canSpeak ? RoomAudio.speechDelay(event.tone, style) : 0;
+    const under = canSpeak && delay === 0 && style !== 'none';
     const notes = style === 'none' ? [] : RoomAudio.motif(event.tone);
     const gap = style === 'bell' ? 0.22 : style === 'beep' ? 0.16 : 0.18;
     const length = style === 'bell' ? 0.9 : style === 'beep' ? 0.14 : 0.55;
@@ -159,26 +197,24 @@ class RoomAudio {
     notes.forEach((frequency, i) => {
       const last = i === notes.length - 1;
       this.note(frequency, time + i * gap, event.tone === 'finish' && last ? length * 1.6 : length, style,
-        event.tone === 'tick' ? 0.16 : 0.26);
+        event.tone === 'tick' ? 0.16 : under ? 0.15 : 0.26);
     });
-    const speak = options.voice ?? this.voice;
-    const voice = speak && this.pickVoice();
-    const text = event.speech ?? event.label;
-    let delay = 0;
-    if (voice && text && typeof SpeechSynthesisUtterance === 'function') {
-      delay = notes.length ? Math.round((notes.length - 1) * gap * 1000 + 160) : 0;
-      this.speechTimer = setTimeout(() => {
-        this.speechTimer = null;
-        try {
-          const speech = new SpeechSynthesisUtterance(text);
-          speech.voice = voice;
-          speech.lang = voice.lang;
-          speech.volume = this.volume;
-          speech.rate = 1;
-          window.speechSynthesis.speak(speech);
-        } catch { /* Tones and the visual cue still work. */ }
-      }, delay);
-    }
+    if (!canSpeak) return 0;
+    const say = () => {
+      this.speechTimer = null;
+      try {
+        // T2 (Carbon 5): if the voice list is not loaded yet, still speak with the browser's default voice.
+        const voice = this.pickVoice();
+        const speech = new SpeechSynthesisUtterance(text);
+        if (voice) { speech.voice = voice; speech.lang = voice.lang; } else speech.lang = 'en-US';
+        speech.volume = this.volume;
+        speech.rate = 1;
+        if (typeof window.speechSynthesis.resume === 'function') window.speechSynthesis.resume();
+        window.speechSynthesis.speak(speech);
+      } catch { /* Tones and the visual cue still work. */ }
+    };
+    if (delay) this.speechTimer = setTimeout(say, delay);
+    else say();
     return delay;
   }
 }

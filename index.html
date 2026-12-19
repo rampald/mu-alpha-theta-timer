@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101b39">
+  <meta name="description" content="An offline-capable proctor clock for Mu Alpha Theta math competitions and practice.">
+  <title>Mu Alpha Theta Timer</title>
+  <link rel="icon" href="icon-192.png">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="MAT Timer">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="timer-core.js"></script>
+  <script defer src="audio.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="brand">
+      <span class="logo"><img src="famat-logo.png" alt="FAMAT" width="118" height="30"></span>
+      <div><p class="eyebrow">COMPETITION CLOCK</p><h1>Mu Alpha Theta Timer</h1></div>
+    </div>
+    <nav class="tools" aria-label="Display and help">
+      <button id="colorblind" type="button" aria-pressed="false" title="Colorblind-safe colors with text labels">Colorblind: Off</button>
+      <button id="audio-open" type="button">Audio options</button>
+      <button id="settings-open" type="button">Settings</button>
+      <button id="project" type="button" aria-pressed="false">Projector</button>
+      <button id="about-open" type="button">About</button>
+    </nav>
+  </header>
+
+  <main class="workspace">
+    <section class="room-strip" aria-label="Room timers">
+      <div id="rooms" class="rooms"></div>
+      <button id="add-room" type="button">+ Add room</button>
+      <p id="room-audio-help" class="muted room-help">
+        Click a room's name to rename it; use its &times; to delete it. Only the selected room plays sound.
+        Other running rooms keep counting and show every cue on screen.
+      </p>
+    </section>
+
+    <div class="layout">
+      <section class="main-column" aria-labelledby="mode-name">
+        <div id="stage" class="stage" data-stage="normal" data-state="ready">
+          <div class="stage-top">
+            <div><button id="room-name" class="eyebrow stage-room" type="button" title="Rename this room">ROOM 1</button><h2 id="mode-name">Team</h2></div>
+            <div class="stage-flags"><span id="state-tag" class="state-tag" data-tag="ready"><span class="tag-icon" aria-hidden="true">&#9675;</span><span id="state-tag-text">READY</span></span>
+            <span id="status" class="badge" role="status">Ready</span></div>
+          </div>
+          <div class="clock">
+            <p id="counter" class="counter"></p>
+            <div id="digits" class="digits" role="timer" aria-live="off">01:00</div>
+            <p id="clock-label" class="clock-label">Time in this minute</p>
+            <div id="ruler" class="ruler" aria-hidden="true"><div id="ruler-fill" class="ruler-fill"></div><div id="ruler-ticks" class="ruler-ticks"></div></div>
+            <p id="scoring-window" class="counter" hidden></p>
+            <p id="relays-landmarks" class="counter" hidden></p>
+          </div>
+          <div id="cue-banner" class="cue-banner" aria-hidden="true"></div>
+          <div class="stage-bottom">
+            <div class="progress-label"><span id="progress-name">Minute progress</span><span id="overall"></span></div>
+            <progress id="progress" max="1" value="0" aria-labelledby="progress-name"></progress>
+            <p id="caption" class="caption"><span class="signal" aria-hidden="true"></span><span id="cue-text" role="status">Ready to start</span></p>
+          </div>
+        </div>
+        <div class="controls" aria-label="Timer controls">
+          <button id="start" class="primary" type="button">Start question 1</button>
+          <button id="stop" type="button" hidden>End question</button>
+          <button id="redo" type="button" hidden>Redo last question</button>
+          <button id="reset" type="button" disabled>Reset</button>
+        </div>
+      </section>
+
+      <aside class="rail" aria-label="Proctor controls">
+        <section class="panel preset-panel">
+          <label class="field-label preset-label" for="preset">Round type for this room</label>
+          <select id="preset" class="preset-select"></select>
+          <p id="preset-lock" class="muted" hidden>Pause and reset the clock to change the round type.</p>
+          <p id="summary" class="muted"></p>
+          <button id="custom-open" type="button" hidden>Edit custom timer</button>
+        </section>
+        <section class="panel notify-panel" aria-labelledby="notify-title">
+          <div class="panel-heading"><h2 id="notify-title">Notifications</h2><span id="notify-room" class="audio-status"></span></div>
+          <p class="muted">Choose which cues happen in this room. Changes apply right away, even while the clock runs (to cues not yet reached).</p>
+          <div class="notify-quick">
+            <button id="notify-all-visual" type="button">All visual only</button>
+            <button id="notify-all-audio" type="button">All audio + visual</button>
+            <button id="notify-defaults" type="button">Defaults</button>
+          </div>
+          <ul id="notify-list" class="notify-list"></ul>
+        </section>
+        <section class="panel cues">
+          <h2>Upcoming cues</h2>
+          <p id="queue-label" class="muted">Question time left at each cue</p>
+          <ol id="queue"></ol>
+          <p id="no-queue" class="muted" hidden>No more cues for this run.</p>
+        </section>
+        <section class="panel audio-panel">
+          <div class="panel-heading"><h2>Room audio</h2><span id="audio-status" class="audio-status" role="status">Tap to enable</span></div>
+          <p id="audio-summary" class="muted">Voice on - Short cues - Soft chime</p>
+          <div class="audio-tools">
+            <button id="test-sound" type="button">Test sound</button>
+            <button id="mute" type="button" aria-pressed="false">Mute</button>
+            <button id="audio-open-2" type="button">Audio options</button>
+          </div>
+        </section>
+      </aside>
+    </div>
+
+    <footer class="foot"><span>Presets follow the legacy app and draft State 2027 rules. Verify against your event instructions before use.</span><span><kbd>Space</kbd> Start / pause outside controls <span class="divide">&middot;</span> <kbd>F</kbd> Projector <span class="divide">&middot;</span> <kbd>M</kbd> Mute</span></footer>
+  </main>
+
+  <dialog id="settings" aria-labelledby="settings-title">
+    <form method="dialog">
+      <h2 id="settings-title">Settings</h2>
+      <fieldset class="profiles"><legend>Settings profile</legend>
+        <label class="check"><input type="radio" name="profile" value="recommended" id="profile-recommended"> Recommended (short female voice cues, Ready + 3-2-1 + Begin, Time, audio + visual)</label>
+        <label class="check"><input type="radio" name="profile" value="legacy" id="profile-legacy"> Legacy (original MAO Timers: 15 min / 5 min / 1 min / 15 s, Ready - Begin, classic beep and look)</label>
+        <label class="check"><input type="radio" name="profile" value="mine" id="profile-mine"> My defaults <span id="mine-status" class="muted"></span></label>
+        <div class="profile-tools">
+          <button id="save-mine" type="button">Save current settings as my defaults</button>
+          <button id="reset-recommended" type="button">Reset to Recommended</button>
+          <button id="export-settings" type="button">Export settings file</button>
+          <button id="import-settings" type="button">Import settings file</button>
+          <input id="import-file" type="file" accept=".json,application/json" hidden>
+        </div>
+        <p id="profile-status" class="muted" role="status">New rooms start from the chosen profile. Each room can still be changed.</p>
+      </fieldset>
+      <label class="field-label" for="theme">Look</label>
+      <select id="theme"><option value="scoreboard">Scoreboard (default)</option><option value="chalk">Chalk &amp; Graph Paper</option><option value="swiss">Swiss Precision</option><option value="classic">Classic (MAO Timers)</option></select>
+      <label class="check"><input type="checkbox" id="contrast"> High contrast</label>
+      <label class="check"><input type="checkbox" id="colorblind-check"> Colorblind mode (blue / yellow / orange, text labels, striped final seconds)</label>
+      <label class="field-label" for="lead-in">Ready countdown before the clock starts</label>
+      <select id="lead-in"><option value="0">Off</option><option value="3">3 seconds</option><option value="5">5 seconds</option></select>
+      <p class="muted">Says "Ready." with a large 3-2-1 on screen, then "Begin." exactly when the clock starts.</p>
+      <label class="check"><input type="checkbox" id="wake"> Keep the screen awake while a timer runs</label>
+      <p id="wake-status" class="muted"></p>
+      <div class="dialog-actions"><button class="primary">Done</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="audio-options" aria-labelledby="audio-title">
+    <form method="dialog">
+      <h2 id="audio-title">Audio options</h2>
+      <label class="check"><input type="checkbox" id="voice"> Voice cues (spoken words)</label>
+      <label class="field-label" for="voice-pick">Voice</label>
+      <div class="row"><select id="voice-pick"></select><button id="preview-voice" type="button">Preview</button></div>
+      <p id="voice-status" class="muted"></p>
+      <fieldset><legend>Cue wording</legend>
+        <label class="check"><input type="radio" name="cue-style" value="short" id="cue-short"> Short (default): "Five minutes", "Second minute", "Time"</label>
+        <label class="check"><input type="radio" name="cue-style" value="full" id="cue-full"> Full: "Five minutes remaining.", "Time. Pencils down."</label>
+        <button id="preview-style" type="button">Preview wording</button>
+      </fieldset>
+      <label class="field-label" for="sound-style">Sound</label>
+      <div class="row"><select id="sound-style"></select><button id="preview-sound" type="button">Preview</button></div>
+      <label class="field-label" for="volume">Volume <output id="volume-value" for="volume">75%</output></label>
+      <input id="volume" type="range" min="0" max="100" value="75">
+      <p id="preview-status" class="muted" role="status"></p>
+      <p class="muted">Every cue always shows on screen. Sounds are made by the browser, so they work offline.</p>
+      <div class="dialog-actions"><button class="primary">Done</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="custom" aria-labelledby="custom-title">
+    <form id="custom-form">
+      <h2 id="custom-title">Custom timer</h2>
+      <p class="muted">Set a duration and the warnings to start with. You can change warnings later under Notifications.</p>
+      <div class="duration">
+        <label>Hours <input id="hours" type="number" min="0" max="99" step="1" required></label>
+        <label>Minutes <input id="minutes" type="number" min="0" max="59" step="1" required></label>
+        <label>Seconds <input id="seconds" type="number" min="0" max="59" step="1" required></label>
+      </div>
+      <fieldset><legend>Warnings</legend>
+        <label class="check"><input type="checkbox" name="mark" value="900"> 15 minutes</label>
+        <label class="check"><input type="checkbox" name="mark" value="300"> 5 minutes</label>
+        <label class="check"><input type="checkbox" name="mark" value="60"> 1 minute</label>
+        <label class="check"><input type="checkbox" name="mark" value="15"> 15 seconds</label>
+      </fieldset>
+      <p class="muted">Warnings at or above the full duration are skipped.</p>
+      <p id="custom-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button id="custom-cancel" type="button">Cancel</button><button class="primary" type="submit">Apply timer</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="confirm" aria-labelledby="confirm-title">
+    <form method="dialog">
+      <h2 id="confirm-title"></h2><p id="confirm-text" class="muted"></p>
+      <div class="dialog-actions"><button value="cancel" autofocus>Cancel</button><button id="confirm-yes" class="primary" value="yes">Confirm</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="about" aria-labelledby="about-title">
+    <form method="dialog">
+      <h2 id="about-title">About this timer</h2>
+      <p>Inspired by MAO Timers by Matthew Zhu (mz496) for the FAMAT Student Delegates (2014).</p>
+      <p>Presets model the legacy app. Use the timing instructions for your specific event as the source of truth.</p>
+      <p>Use Projector or press F to toggle the large display. If the browser cannot enter fullscreen, the large display stays in the window. Exit it using the same control, or press Escape when no dialog is open.</p>
+      <p id="offline-status" class="muted">For offline use, keep all site files together and open index.html, or use the single-file download.</p>
+      <p>To install from a hosted copy, use your browser's install menu. On iPad, use Safari's Share menu and choose Add to Home Screen.</p>
+      <div class="dialog-actions"><button id="install" type="button" hidden>Install app</button><button class="primary">Done</button></div>
+    </form>
+  </dialog>
+  <noscript>This competition clock needs JavaScript to run.</noscript>
+</body>
+</html>

@@ -1,0 +1,1573 @@
+'use strict';
+/* Mu Alpha Theta Timer - app.
+ * Merged base (t55502): t9130 app + t9938 held-Enter + t10532 double-click Start guard + t10645 paused warning
+ * and accessible room names (these already include t1876 sound guard and t2066 wake-lock fixes).
+ * t55502 adds: room rename / delete, per-room notifications (audio + visual or visual only), audio options
+ * (voice on by default, female voice, Short/Full wording, sound styles, previews), Ready/Begin lead-in.
+ */
+
+(() => {
+  const { titles, groups, defaultCustom, defaultCues, normalizeCues, cueOptions, makePreset, format, Timer } = TimerCore;
+  const $ = id => document.getElementById(id);
+  const key = 'famat-mat-timer-v2';
+  const oldKey = 'famat-mat-timer-v1';
+  const maxRooms = 6;
+  const stateRelays = 'state-2027-math-relays';
+  const relayMinutes = [2, 4, 6];
+  const now = () => Date.now();
+  const models = new Map();
+  const designs = ['scoreboard', 'chalk', 'swiss', 'classic'];
+  const mineKey = 'famat-mat-timer-mydefaults';
+  const legacyMarks = [900, 300, 60, 15];
+  // Profiles (Derek, Dec 19): Recommended, Legacy (original MAO Timers), My defaults.
+  const PROFILES = {
+    recommended: { voice: true, cueStyle: 'short', leadIn: 3, sound: 'chime', colorblind: false, theme: 'scoreboard' },
+    legacy: { voice: true, cueStyle: 'short', leadIn: 3, sound: 'beep', colorblind: false, theme: 'classic' }
+  };
+  const profileKeys = ['voice', 'voiceURI', 'cueStyle', 'leadIn', 'sound', 'colorblind', 'theme', 'contrast', 'volume', 'wake'];
+  let myDefaults = null;
+  try { myDefaults = JSON.parse(localStorage.getItem(mineKey)); } catch { /* Storage is optional. */ }
+  let nextRoomId = 1;
+  const saneCustom = value => {
+    try { makePreset('custom', value); return { total: value.total, marks: [...value.marks] }; }
+    catch { return { total: defaultCustom.total, marks: [...defaultCustom.marks] }; }
+  };
+
+  // Notification choices a room starts with, from the chosen profile.
+  function cuesForNewRoom(id, custom, profile = settings.profile) {
+    if (profile === 'mine' && myDefaults?.cues?.[id]) return normalizeCues(myDefaults.cues[id], id, custom);
+    const cues = defaultCues(id, custom);
+    if (profile === 'legacy' && !id.startsWith('state-')) cues.marks = cues.marks.filter(m => legacyMarks.includes(m));
+    return cues;
+  }
+
+  function readSettings() {
+    let saved = null;
+    let old = null;
+    try { saved = JSON.parse(localStorage.getItem(key)); } catch { /* Storage is optional. */ }
+    if (!saved) { try { old = JSON.parse(localStorage.getItem(oldKey)); } catch { /* Storage is optional. */ } }
+    const src = saved || old || {};
+    // Looks: scoreboard (default) / chalk / swiss / classic. Old v1 themes map across; v1 'contrast' becomes the toggle.
+    const theme = designs.includes(src.theme) ? src.theme : src.theme === 'light' ? 'swiss' : 'scoreboard';
+    let colorblind = saved?.colorblind === true;
+    try {
+      const flag = new URLSearchParams(location.search).get('colorblind');
+      if (flag === '1' || flag === 'true') colorblind = true;
+      else if (flag === '0' || flag === 'false') colorblind = false;
+    } catch { /* No query string support. */ }
+    return {
+      theme, contrast: saved ? saved.contrast === true : src.theme === 'contrast', colorblind,
+      profile: ['recommended', 'legacy', 'mine'].includes(saved?.profile) ? saved.profile : 'recommended',
+      volume: Number.isFinite(src.volume) ? Math.max(0, Math.min(100, src.volume)) : 75,
+      // Voice cues are ON by default (Derek, Dec 19). Only a v2 save can turn them off.
+      voice: saved ? saved.voice !== false : true,
+      voiceURI: typeof src.voiceURI === 'string' ? src.voiceURI : '',
+      cueStyle: src.cueStyle === 'full' ? 'full' : 'short',
+      sound: ['chime', 'bell', 'beep', 'none'].includes(src.sound) ? src.sound : 'chime',
+      leadIn: saved ? ([0, 3, 5].includes(saved.leadIn) ? saved.leadIn : 3) : 3,
+      wake: src.wake !== false, muted: src.muted === true,
+      rooms: Array.isArray(src.rooms) ? src.rooms.slice(0, maxRooms) : [{ id: 'team' }]
+    };
+  }
+
+  const settings = readSettings();
+  let active = 1;
+  let renderedTimer = null;
+  let renderedPause = null;
+  let renderedStop = null;
+  let currentTest = null;
+  let queueKey = '';
+  let notifyKey = '';
+  let pendingConfirm = null;
+  let endContext = 0;
+  let installPrompt = null;
+  let wakeAttempt = null;
+  let audioDelivery = 0;
+  let pendingCue = null;
+  let sampleOwnsAudio = false;
+  let bannerTimer = null;
+  let lastVisual = null;
+  const cueLog = [];
+  const audio = new RoomAudio(renderAudio);
+
+  const cleanName = (value, fallback) => {
+    const text = String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 40);
+    return text || fallback;
+  };
+
+  function addRoom(saved = {}) {
+    if (models.size >= maxRooms) return;
+    const id = Object.hasOwn(titles, saved?.id) ? saved.id : 'team';
+    const custom = saneCustom(saved?.custom);
+    const number = nextRoomId++;
+    const name = cleanName(saved?.name, 'Room ' + (models.size + 1));
+    const cuesBy = {};
+    if (saved?.cues && typeof saved.cues === 'object') {
+      for (const [preset, cues] of Object.entries(saved.cues)) {
+        if (Object.hasOwn(titles, preset)) cuesBy[preset] = normalizeCues(cues, preset, custom);
+      }
+    }
+    const tile = document.createElement('div');
+    tile.className = 'room-tile';
+    tile.dataset.room = String(number);
+    const head = document.createElement('div');
+    head.className = 'room-head';
+    const label = document.createElement('button');
+    label.type = 'button';
+    label.className = 'room-label';
+    label.id = 'timer-room-name-' + number;
+    label.title = 'Click to rename';
+    label.textContent = name;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'room-x';
+    remove.textContent = '\u00d7';
+    remove.setAttribute('aria-label', 'Delete ' + name);
+    remove.title = 'Delete this room';
+    head.append(label, remove);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'room';
+    button.setAttribute('aria-labelledby', label.id);
+    const digits = document.createElement('span');
+    digits.className = 'room-time';
+    // Only these miniature digits are visual-only. The main clock remains a timer.
+    digits.setAttribute('aria-hidden', 'true');
+    const line = document.createElement('small');
+    const audioScope = document.createElement('small');
+    const description = document.createElement('span');
+    description.id = 'timer-room-description-' + number;
+    description.hidden = true;
+    button.setAttribute('aria-describedby', description.id);
+    button.append(digits, line, audioScope, description);
+    button.addEventListener('click', () => selectRoom(number));
+    label.addEventListener('click', () => { selectRoom(number); editName(number); });
+    remove.addEventListener('click', () => deleteRoom(number));
+    tile.append(head, button);
+    $('rooms').append(tile);
+    const cues = cuesBy[id] || cuesForNewRoom(id, custom);
+    cuesBy[id] = cues;
+    models.set(number, { timer: new Timer(makePreset(id, custom, cues)), custom, cuesBy, name, tile, label, remove,
+      button, digits, line, audioScope, description });
+    return number;
+  }
+
+  for (const saved of settings.rooms) addRoom(saved);
+  if (!models.size) addRoom();
+  active = models.keys().next().value;
+  // Every round type, grouped so the list is easy to scan.
+  for (const [groupLabel, ids] of groups) {
+    const group = document.createElement('optgroup');
+    group.label = groupLabel;
+    for (const id of ids) group.append(new Option(titles[id].replace(' (Review Candidate)', ''), id));
+    $('preset').append(group);
+  }
+
+  function saveSettings() {
+    const rooms = Array.from(models.values(), ({ timer, custom, name, cuesBy }) => ({ id: timer.preset.id, custom, name, cues: cuesBy }));
+    try { localStorage.setItem(key, JSON.stringify({ ...settings, rooms })); } catch { /* Continue without storage. */ }
+  }
+
+  const setText = (node, value) => { if (node.textContent !== value) node.textContent = value; };
+  const room = () => models.get(active);
+  const live = snapshot => ['preparing', 'running', 'paused'].includes(snapshot.state);
+  const busy = timer => ['preparing', 'running'].includes(timer.state);
+  const ownsPause = (owner, timer) => owner?.timer === timer && owner.number === active &&
+    owner.question === timer.question && owner.context === endContext;
+  const useDuration = seconds => format(seconds * 1000);
+  const shouldHold = () => settings.wake && document.visibilityState === 'visible' &&
+    Array.from(models.values()).some(({ timer }) => busy(timer));
+  const restartClass = (el, name) => { el.classList.remove(name); void el.offsetWidth; el.classList.add(name); };
+
+  function renderSoundTest() {
+    const state = room().timer.state;
+    const blocked = live(room().timer);
+    const reason = { preparing: 'a countdown', running: 'a running timer', paused: 'a paused timer' }[state];
+    const label = settings.muted || !settings.volume ? 'Muted' :
+      audio.error || (audio.ready ? 'Browser audio ready' : 'Tap to enable');
+    const detail = blocked ? 'Test sound unavailable during ' + reason + '.' : currentTest?.status;
+    $('test-sound').disabled = blocked;
+    setText($('audio-status'), detail ? label + ' \u00b7 ' + detail : label);
+  }
+
+  function voiceSummary() {
+    const voice = audio.pickVoice();
+    return voice ? voice.name : 'no voice installed';
+  }
+
+  function renderVoicePicker() {
+    const pick = $('voice-pick');
+    const voices = audio.voices().slice().sort((a, b) =>
+      (/^en/i.test(b.lang) - /^en/i.test(a.lang)) || a.name.localeCompare(b.name));
+    const wanted = ['', ...voices.map(v => v.voiceURI)].join('|');
+    if (pick.dataset.list !== wanted) {
+      pick.dataset.list = wanted;
+      const auto = new Option('Automatic (best female voice)', '');
+      pick.replaceChildren(auto, ...voices.map(v => new Option(v.name + ' (' + v.lang + ')', v.voiceURI)));
+    }
+    pick.value = voices.some(v => v.voiceURI === settings.voiceURI) ? settings.voiceURI : '';
+    pick.disabled = !settings.voice;
+    $('preview-voice').disabled = !settings.voice;
+  }
+
+  function renderAudio() {
+    renderSoundTest();
+    $('mute').textContent = settings.muted ? 'Unmute' : 'Mute';
+    $('mute').setAttribute('aria-pressed', String(settings.muted));
+    setText($('audio-summary'), (settings.voice ? 'Voice on (' + voiceSummary() + ')' : 'Voice off') + ' \u00b7 ' +
+      (settings.cueStyle === 'full' ? 'Full cues' : 'Short cues') + ' \u00b7 ' + SOUND_STYLES[settings.sound]);
+    if ($('audio-options').open) {
+      renderVoicePicker();
+      setText($('voice-status'), !settings.voice ? 'Voice cues are off. Tones and on-screen cues still work.' :
+        audio.voices().length ? 'Speaking with: ' + voiceSummary() + '.' :
+        'No installed voice found yet. Tones and on-screen cues still work.');
+    }
+  }
+
+  function cancelSound() {
+    audioDelivery++;
+    pendingCue = null;
+    currentTest = null;
+    sampleOwnsAudio = false;
+    audio.cancel();
+  }
+
+  function retireSoundTest() {
+    currentTest = null;
+    if (!sampleOwnsAudio) return;
+    sampleOwnsAudio = false;
+    audio.cancel();
+  }
+
+  function timerCueHasChannel() {
+    // A finish cue may still own the channel after the clock is no longer live.
+    return pendingCue !== null || (!sampleOwnsAudio &&
+      (audio.nodes.size || audio.speechTimer !== null ||
+       window.speechSynthesis?.speaking || window.speechSynthesis?.pending));
+  }
+
+  function applySettings() {
+    const root = document.documentElement;
+    // data-theme keeps the merged base palette (dark / light / contrast); data-design adds the chosen look.
+    root.dataset.theme = settings.contrast ? 'contrast' : ['swiss', 'classic'].includes(settings.theme) ? 'light' : 'dark';
+    root.dataset.design = settings.theme;
+    root.dataset.contrast = String(settings.contrast);
+    root.dataset.colorblind = String(settings.colorblind);
+    $('theme').value = settings.theme;
+    $('contrast').checked = settings.contrast;
+    $('colorblind-check').checked = settings.colorblind;
+    $('colorblind').setAttribute('aria-pressed', String(settings.colorblind));
+    setText($('colorblind'), 'Colorblind: ' + (settings.colorblind ? 'On' : 'Off'));
+    for (const radio of document.querySelectorAll('[name=profile]')) radio.checked = radio.value === settings.profile;
+    $('profile-mine').disabled = !myDefaults;
+    setText($('mine-status'), myDefaults ? '(saved ' + String(myDefaults.saved || '').slice(0, 10) + ')' : '(none saved yet)');
+    $('volume').value = String(settings.volume);
+    $('volume-value').textContent = settings.volume + '%';
+    $('voice').checked = settings.voice;
+    $('lead-in').value = String(settings.leadIn);
+    $('wake').checked = settings.wake;
+    $('cue-short').checked = settings.cueStyle !== 'full';
+    $('cue-full').checked = settings.cueStyle === 'full';
+    $('sound-style').value = settings.sound;
+    if (audio.voice && !settings.voice) cancelSound();
+    audio.volume = settings.volume / 100;
+    audio.muted = settings.muted;
+    audio.voice = settings.voice;
+    audio.voiceURI = settings.voiceURI;
+    audio.style = settings.sound;
+    audio.applyVolume();
+    renderAudio();
+  }
+
+  function flash() {
+    const el = $('caption');
+    el.classList.remove('flash');
+    void el.offsetWidth;
+    el.classList.add('flash');
+  }
+
+  // VISUAL FIRST. Every cue, audible or not, is shown here before any sound can start.
+  function showVisual(event, number = active) {
+    const entry = models.get(number);
+    cueLog.push({ room: number, label: event.label, kind: event.kind, audio: event.audio !== false, shownAt: now() });
+    if (cueLog.length > 300) cueLog.shift();
+    if (entry) restartClass(entry.tile, 'cue-flash');
+    if (number === active) {
+      flash();
+      const banner = $('cue-banner');
+      banner.textContent = event.label;
+      banner.dataset.visualOnly = String(event.audio === false);
+      restartClass(banner, 'show');
+      clearTimeout(bannerTimer);
+      bannerTimer = setTimeout(() => banner.classList.remove('show'), event.kind === 'finish' ? 6000 : 2600);
+    }
+    lastVisual = event;
+  }
+
+  const spoken = event => ({ ...event, speech: settings.cueStyle === 'full' ? event.full || event.label : event.label });
+
+  // The only route to the speaker. It refuses to sound a cue that was not just shown.
+  function playShown(event, options) {
+    if (lastVisual !== event) showVisual(event);
+    return audio.play(spoken(event), options);
+  }
+
+  function announce(event) {
+    showVisual(event);
+    if (event.audio === false) return; // Visual only: no sound by design.
+    const generation = ++audioDelivery;
+    pendingCue = null;
+    const selected = active;
+    const scheduled = event.scheduled ?? now();
+    const play = () => {
+      if (pendingCue === generation) pendingCue = null;
+      const fresh = event.kind === 'finish' || now() - scheduled <= 1500;
+      if (!fresh || generation !== audioDelivery || selected !== active || !audio.ready) return;
+      try { playShown(event); }
+      catch { audio.error = 'Audio interrupted. Visual cues are still active.'; renderAudio(); }
+    };
+    if (audio.ready) play();
+    else if (audio.pending) {
+      pendingCue = generation;
+      audio.pending.then(play);
+    }
+  }
+
+  // One clock drives the display. A late browser callback never moves a deadline.
+  // The core consumes every threshold. Only a current cue is audible after a gap.
+  function dispatch(events, time) {
+    if (!events.length) return;
+    retireSoundTest();
+    const latest = events[events.length - 1];
+    if (latest.kind === 'finish' || time - latest.scheduled <= 1500) announce(latest);
+  }
+
+  function beat() {
+    const time = now();
+    for (const [number, { timer }] of models) {
+      const events = timer.tick(time);
+      if (number === active) dispatch(events, time);
+      else if (events.length) showVisual(events[events.length - 1], number); // Unselected rooms: visual only.
+    }
+    render(time);
+    syncWake();
+  }
+
+  function describe(p) {
+    if (p.id === stateRelays) return 'Practice + ' + (p.questions - 1) + ' counted rounds \u00b7 ' +
+      useDuration(p.total) + ' per slot';
+    if (p.questions) return p.questions + ' questions \u00b7 ' + useDuration(p.total) + ' per question';
+    if (p.id === 'hustle') return p.count + ' rounds \u00b7 ' + useDuration(p.segment) + ' each \u00b7 no break';
+    if (p.id === 'continuous') return 'Practice mode \u00b7 ' + p.count + ' one-minute intervals';
+    return useDuration(p.total) + ' total \u00b7 one clock';
+  }
+
+  function canFocusTerminalTarget(element) {
+    return element.isConnected && !element.matches(':disabled') &&
+      !element.closest('[hidden], [inert]') && element.getClientRects().length > 0 &&
+      getComputedStyle(element).visibility === 'visible';
+  }
+
+  function repairTerminalFocus(previousControl) {
+    // Disabling or hiding a focused control can leave activeElement on body.
+    const focused = document.activeElement;
+    if ((focused !== previousControl && focused !== document.body) || document.querySelector('dialog[open]')) return;
+    const reset = $('reset');
+    if (canFocusTerminalTarget(reset)) reset.focus();
+    else {
+      const status = $('cue-text');
+      if (!canFocusTerminalTarget(status)) return;
+      status.tabIndex = -1; // Programmatic destination, not a new Tab stop.
+      status.focus();
+    }
+  }
+
+  function isFinalQuestion(p, s) {
+    return p.questions && s.question === p.questions &&
+      (s.state === 'finished' || s.state === 'stopped');
+  }
+
+  function renderFinalQuestionLabels(s, relays) {
+    const endedEarly = s.state === 'stopped';
+    if (document.body.classList.contains('projecting')) {
+      setText($('status'), endedEarly ? 'Ended early' : 'Finished');
+      setText($('start'), relays ? 'No more rounds' : 'All questions complete');
+    } else {
+      const unit = relays ? 'round' : 'question';
+      const label = endedEarly ? 'Final ' + unit + ' ended early' : 'Time for the final ' + unit;
+      setText($('status'), label);
+      setText($('start'), label);
+    }
+  }
+
+  function scoringWindowText(p, s) {
+    if (p.id !== 'state-2027-ciphering') return '';
+    if (s.state === 'finished' || s.state === 'stopped') return 'Scoring window closed';
+    if (s.state === 'ready' || s.preparing) {
+      return 'Scoring window has not started' + (s.state === 'paused' ? ' \u00b7 Paused' : '');
+    }
+    const points = [12, 8, 4][s.segment - 1];
+    return 'Scoring window \u00b7 ' + points + ' points' +
+      (s.state === 'paused' ? ' \u00b7 Paused \u2014 not accepting submissions' : '');
+  }
+
+  function relaySlotName(slot) {
+    return slot === 1 ? 'Practice' : 'Round ' + (slot - 1);
+  }
+
+  function relaySlotLabel(p, s) {
+    if (s.question === 1) return 'Practice round \u00b7 Not counted';
+    return relaySlotName(s.question) + ' / ' + (p.questions - 1) +
+      (s.question === p.questions ? ' \u00b7 Final round' : '');
+  }
+
+  function relayLandmarksText(p, s, slot) {
+    const phase = s.preparing ? (s.state === 'paused' ? 'Countdown paused (clock not started)' : 'Clock not started') :
+      ({ ready: 'Clock not started', running: 'Clock running', paused: 'Clock paused',
+        stopped: 'Ended early', finished: 'Time' })[s.state];
+    const purpose = s.question === 1 ? 'Practice timing' : 'Submission landmarks';
+    const elapsed = p.total * 1000 - s.remaining;
+    const started = s.state !== 'ready' && !s.preparing;
+    const marks = relayMinutes.map(minute => {
+      const label = minute + ' min';
+      if (!started) return label;
+      if (elapsed >= minute * 60000) return label + ' reached';
+      return label + (s.state === 'stopped' ? ' not reached' : ' pending');
+    });
+    return [slot, phase, purpose, marks.join(' / ')].join(' \u00b7 ');
+  }
+
+  function syncOperatorReadbackVisibility() {
+    const projecting = document.body.classList.contains('projecting');
+    for (const id of ['scoring-window', 'relays-landmarks']) {
+      const row = $(id);
+      const hidden = row.textContent === '' || projecting;
+      if (row.hidden !== hidden) row.hidden = hidden;
+    }
+  }
+
+  const roomStateLabels = {
+    ready: 'Ready', preparing: 'Ready countdown', running: 'Running',
+    paused: 'Paused', stopped: 'Ended early', finished: 'Finished'
+  };
+
+  const tagWords = { m900: '15 MIN', m600: '10 MIN', m300: '5 MIN', m180: '3 MIN', m120: '2 MIN', m75: '1:15',
+    m60: 'FINAL MINUTE', m30: '30 SEC', m15: '15 SEC', countdown: 'FINAL SECONDS', halfway: 'HALFWAY' };
+  const stageIcons = { early: '\u25d4', notice: '\u25d1', attention: '\u25d5', urgent: '\u25cf' };
+  function stateTag(s) {
+    if (s.preparing) return ['ready', 'READY', '\u25cb'];
+    if (s.state === 'ready') return ['ready', 'READY', '\u25cb'];
+    if (s.state === 'paused') return ['paused', 'PAUSED', '\u2016'];
+    if (s.state === 'stopped') return ['stopped', 'ENDED', '\u25a0'];
+    if (s.state === 'finished') return ['finished', 'TIME', '\u25a0'];
+    if (s.stage !== 'normal' && s.last && tagWords[s.last.key]) return [s.stage, tagWords[s.last.key], stageIcons[s.stage] || '\u25cf'];
+    return ['running', 'RUNNING', '\u25e6'];
+  }
+
+  let rulerKey = '';
+  function renderRuler(p, s) {
+    const seg = p.segment;
+    const index = s.segment - 1;
+    const k = active + '|' + p.id + '|' + index + '|' + JSON.stringify(p.cues);
+    if (k !== rulerKey) {
+      rulerKey = k;
+      const start = index * seg;
+      const marks = p.schedule.filter(c => c.at > start && c.at < start + seg &&
+        (c.kind === 'warning' || (c.kind === 'countdown' && c.label === 'Ten')));
+      $('ruler-ticks').replaceChildren(...marks.map(c => {
+        const tick = document.createElement('span');
+        tick.className = 'tick';
+        tick.dataset.stage = c.stage;
+        tick.style.left = ((c.at - start) / seg * 100).toFixed(3) + '%';
+        tick.title = c.label;
+        return tick;
+      }));
+    }
+    $('ruler-fill').style.width = (s.preparing || s.state === 'ready' ? 0 : Math.min(1, s.progress) * 100).toFixed(2) + '%';
+  }
+
+  // ---------- Notifications (per room, per round type) ----------
+  function cueEnabled(p, row) {
+    if (row.key === 'begin') return true;
+    if (row.mark) return p.cues.marks.includes(row.mark);
+    return Boolean(p.cues[row.key]);
+  }
+
+  function applyCues(entry, cues) {
+    const p = entry.timer.preset;
+    const clean = normalizeCues(cues, p.id, entry.custom);
+    entry.cuesBy[p.id] = clean;
+    entry.timer.setPreset(makePreset(p.id, entry.custom, clean));
+    queueKey = '';
+    saveSettings();
+    render();
+  }
+
+  function renderNotify() {
+    const entry = room();
+    const p = entry.timer.preset;
+    const k = active + '|' + p.id + '|' + JSON.stringify(p.cues);
+    setText($('notify-room'), entry.name);
+    if (k === notifyKey) return;
+    notifyKey = k;
+    const items = cueOptions(p).map(row => {
+      const li = document.createElement('li');
+      li.dataset.key = row.key;
+      const id = 'notify-' + row.key;
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.id = id;
+      box.checked = row.applies && cueEnabled(p, row);
+      box.disabled = row.always || !row.applies;
+      const label = document.createElement('label');
+      label.htmlFor = id;
+      label.textContent = row.label + (row.applies ? '' : ' (' + (row.why || 'not used here') + ')');
+      const mode = document.createElement('select');
+      mode.className = 'notify-mode';
+      mode.setAttribute('aria-label', row.label + ' delivery');
+      mode.append(new Option('Audio + visual', 'both'), new Option('Visual only', 'visual'));
+      mode.value = p.cues.visual[row.key] ? 'visual' : 'both';
+      mode.disabled = !row.applies;
+      box.addEventListener('change', () => {
+        const cues = { ...p.cues, marks: [...p.cues.marks], visual: { ...p.cues.visual } };
+        if (row.mark) cues.marks = box.checked ? [...cues.marks, row.mark] : cues.marks.filter(m => m !== row.mark);
+        else cues[row.key] = box.checked;
+        applyCues(entry, cues);
+      });
+      mode.addEventListener('change', () => {
+        const visual = { ...p.cues.visual };
+        if (mode.value === 'visual') visual[row.key] = true; else delete visual[row.key];
+        applyCues(entry, { ...p.cues, marks: [...p.cues.marks], visual });
+      });
+      li.append(box, label, mode);
+      if (!row.applies) li.classList.add('na');
+      return li;
+    });
+    $('notify-list').replaceChildren(...items);
+  }
+
+  function setAllVisual(visualOnly) {
+    const entry = room();
+    const p = entry.timer.preset;
+    const visual = {};
+    if (visualOnly) for (const row of cueOptions(p)) visual[row.key] = true;
+    applyCues(entry, { ...p.cues, marks: [...p.cues.marks], visual });
+  }
+  $('notify-all-visual').addEventListener('click', () => setAllVisual(true));
+  $('notify-all-audio').addEventListener('click', () => setAllVisual(false));
+  $('notify-defaults').addEventListener('click', () => {
+    const entry = room();
+    applyCues(entry, defaultCues(entry.timer.preset.id, entry.custom));
+  });
+
+  function render(time = now()) {
+    const roomCount = models.size;
+    for (const [number, entry] of models) {
+      const { timer, button, digits, line, audioScope, description, label: nameButton, remove } = entry;
+      const selected = number === active;
+      const s = timer.snapshot(time);
+      const label = s.last && ['warning', 'finish', 'countdown'].includes(s.last.kind)
+        ? s.last.label : ({ ready: timer.preset.title, preparing: 'Ready', running: timer.preset.title,
+          paused: 'Paused', stopped: 'Ended early', finished: 'Time' })[s.state];
+      if (button.dataset.state !== s.state) button.dataset.state = s.state;
+      if (button.dataset.stage !== s.stage) button.dataset.stage = s.stage;
+      if (entry.selected !== selected) {
+        entry.selected = selected;
+        button.setAttribute('aria-current', String(selected));
+        entry.tile.classList.toggle('selected', selected);
+      }
+      if (nameButton.isConnected) setText(nameButton, entry.name);
+      remove.setAttribute('aria-label', 'Delete ' + entry.name);
+      remove.disabled = roomCount <= 1;
+      setText(digits, format(s.remaining));
+      setText(line, s.state === 'paused' ? 'Paused' : label);
+      const scope = selected ? 'Selected \u00b7 Audio eligible' : live(s) ? 'Visual cues only' : '';
+      if (audioScope.hidden !== !scope) audioScope.hidden = !scope;
+      setText(audioScope, scope);
+      setText(description, roomStateLabels[s.state] + '. ' +
+        (selected ? 'Audio eligible.' : 'Visual cues only.'));
+    }
+    const entry = room();
+    const { timer } = entry;
+    const p = timer.preset;
+    const s = timer.snapshot(time);
+    const relays = p.id === stateRelays;
+    const slot = relays ? relaySlotLabel(p, s) : '';
+    const done = s.state === 'finished' || s.state === 'stopped';
+    const finalQuestion = isFinalQuestion(p, s);
+    $('stage').dataset.stage = s.stage;
+    $('stage').dataset.state = s.state;
+    setText($('room-name'), entry.name.toUpperCase());
+    setText($('mode-name'), p.title);
+    // No state is shown by color alone: a text tag and a shape icon always name it.
+    const [tag, tagText, icon] = stateTag(s);
+    const tagEl = $('state-tag');
+    if (tagEl.dataset.tag !== tag) tagEl.dataset.tag = tag;
+    setText($('state-tag-text'), tagText);
+    setText(tagEl.firstElementChild, icon);
+    renderRuler(p, s);
+    if (!finalQuestion) setText($('status'), ({ ready: 'Ready', preparing: 'Ready', running: ({ early: 'Early warning',
+      notice: 'Time warning', attention: 'Time warning', urgent: 'Final seconds' })[s.stage] || 'Running',
+      paused: 'Paused', stopped: 'Ended early', finished: 'Time' })[s.state]);
+    const counter = [];
+    if (relays) counter.push(slot);
+    else if (p.questions) counter.push('Question ' + s.question + ' / ' + p.questions);
+    if (p.unit) counter.push(p.unit + ' ' + s.segment + ' / ' + p.count);
+    $('counter').hidden = !counter.length;
+    setText($('counter'), counter.join('  \u00b7  '));
+    const digits = s.preparing ? String(Math.max(1, Math.ceil(s.readyMs / 1000))) : format(s.segmentRemaining);
+    setText($('digits'), digits);
+    $('digits').classList.toggle('long', digits.length > 5);
+    $('digits').classList.toggle('lead', s.preparing);
+    setText($('clock-label'), s.preparing ? 'Ready \u2014 starts in' : p.unit ? 'Time in this ' + p.unit.toLowerCase() : 'Time on the clock');
+    // Read the same state and segment as the clock, regardless of cue delivery.
+    setText($('scoring-window'), scoringWindowText(p, s));
+    setText($('relays-landmarks'), relays ? relayLandmarksText(p, s, slot) : '');
+    syncOperatorReadbackVisibility();
+    setText($('progress-name'), p.unit ? p.unit + ' progress' : 'Timer progress');
+    setText($('overall'), p.unit ? format(s.remaining) + ' ' + (p.questions ? 'in this question' : 'overall') : '');
+    $('progress').value = s.progress;
+    const note = s.state === 'paused' ? 'Paused' : s.state === 'stopped'
+      ? (relays ? relaySlotName(s.question) : 'Question') + ' ended early' : s.last?.label || 'Ready to start';
+    setText($('cue-text'), finalQuestion ? note + (relays ? ' \u00b7 Final round' : ' \u00b7 Last question') : note);
+    renderSoundTest();
+    const startLabel = {
+      ready: relays ? 'Start ' + relaySlotName(s.question).toLowerCase() :
+        p.questions ? 'Start question ' + s.question : 'Start timer',
+      preparing: 'Pause countdown', running: 'Pause', paused: 'Resume',
+      stopped: relays ? 'Next round' : 'Next question',
+      finished: relays ? 'Next round' : p.questions ? 'Next question' : 'Run again'
+    };
+    // Capture ownership before disabling Start on a final-question transition.
+    // This is separate from Projector layout changes and Cancel countdown.
+    const start = $('start');
+    const repairStartFocus = finalQuestion && timer === renderedTimer && !start.disabled &&
+      document.activeElement === start && !document.querySelector('dialog[open]');
+    renderedTimer = timer;
+    // A render of a different action or owner ends this Pause's identity.
+    if (!busy(timer)) renderedPause = null;
+    else if (!ownsPause(renderedPause, timer)) {
+      renderedPause = { number: active, timer, question: timer.question, context: endContext };
+    }
+    start.disabled = Boolean(finalQuestion);
+    if (finalQuestion) renderFinalQuestionLabels(s, relays);
+    else setText(start, startLabel[s.state]);
+    const stop = $('stop');
+    const cancel = s.preparing;
+    stop.hidden = !p.questions || !live(s);
+    renderedStop = stop.hidden ? null :
+      { number: active, timer, preset: p, question: s.question, context: endContext, cancel };
+    setText(stop, cancel ? 'Cancel countdown' :
+      relays ? 'End ' + (s.question === 1 ? 'practice' : 'round') : 'End question');
+    $('redo').hidden = !p.questions || !(done || (s.state === 'ready' && s.question > 1));
+    setText($('redo'), relays
+      ? 'Redo ' + relaySlotName(s.state === 'ready' && s.question > 1 ? s.question - 1 : s.question).toLowerCase()
+      : 'Redo last question');
+    $('reset').disabled = s.state === 'ready' && s.question === 1;
+    $('preset').value = p.id;
+    $('preset').disabled = live(s);
+    $('preset-lock').hidden = !live(s);
+    $('custom-open').hidden = p.id !== 'custom';
+    $('custom-open').disabled = live(s);
+    $('add-room').disabled = models.size >= maxRooms;
+    setText($('summary'), describe(p));
+    setText($('queue-label'), relays ? 'Slot time at each cue' :
+      p.questions ? 'Question time at each cue' : 'Clock time at each cue');
+    const nextKey = active + '|' + p.id + '|' + p.total + '|' + s.upcoming.map(event => event.at + event.label + event.audio).join('|');
+    if (nextKey !== queueKey) {
+      queueKey = nextKey;
+      $('queue').replaceChildren(...s.upcoming.map(event => {
+        const li = document.createElement('li');
+        const stamp = document.createElement('time');
+        const remainingAtCue = p.total - event.at;
+        stamp.dateTime = 'PT' + remainingAtCue + 'S';
+        stamp.textContent = useDuration(remainingAtCue);
+        const caption = document.createElement('span');
+        caption.textContent = event.label + (event.audio === false ? ' (visual only)' : '');
+        li.append(stamp, caption);
+        return li;
+      }));
+      $('no-queue').hidden = Boolean(s.upcoming.length);
+    }
+    renderNotify();
+    if (repairStartFocus) repairTerminalFocus(start);
+  }
+
+  function selectRoom(number) {
+    const time = now();
+    if (!models.has(number)) return;
+    if (number !== active) {
+      endContext++;
+      cancelSound();
+      // Settle cues due through the switch while the incoming room is still inactive.
+      models.get(number).timer.tick(time);
+      active = number;
+    }
+    render(time);
+  }
+
+  // ---------- Rooms: rename and delete ----------
+  function editName(number) {
+    const entry = models.get(number);
+    if (!entry || entry.editing) return;
+    entry.editing = true;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'room-name-input';
+    input.maxLength = 40;
+    input.value = entry.name;
+    input.setAttribute('aria-label', 'Room name');
+    entry.label.replaceWith(input);
+    input.focus();
+    input.select();
+    let done = false;
+    const finish = commit => {
+      if (done) return;
+      done = true;
+      entry.editing = false;
+      if (commit) entry.name = cleanName(input.value, entry.name);
+      input.replaceWith(entry.label);
+      saveSettings();
+      notifyKey = '';
+      render();
+      if (commit !== null) entry.label.focus();
+    };
+    input.addEventListener('keydown', event => {
+      if (event.key === 'Enter') { event.preventDefault(); finish(true); }
+      else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); finish(false); }
+    });
+    input.addEventListener('blur', () => finish(true));
+  }
+  $('room-name').addEventListener('click', () => editName(active));
+
+  function removeRoom(number) {
+    const entry = models.get(number);
+    if (!entry || models.size <= 1) return;
+    if (number === active) cancelSound();
+    entry.tile.remove();
+    models.delete(number);
+    if (number === active) {
+      endContext++;
+      active = models.keys().next().value;
+    }
+    notifyKey = '';
+    queueKey = '';
+    saveSettings();
+    beat();
+  }
+
+  function deleteRoom(number) {
+    const entry = models.get(number);
+    if (!entry || models.size <= 1) return;
+    if (live(entry.timer)) {
+      showConfirm('Delete ' + entry.name + '?', 'Its timer is running. Deleting the room stops it.', 'Delete room',
+        () => removeRoom(number));
+    } else removeRoom(number);
+  }
+
+  $('add-room').addEventListener('click', () => {
+    const number = addRoom();
+    if (number) {
+      selectRoom(number);
+      saveSettings();
+      room().button.focus();
+    }
+  });
+
+  function startAction() {
+    const { timer } = room();
+    const time = now();
+    if (timer.state === 'ready' && timer.preset.questions) endContext++;
+    retireSoundTest();
+    if (timer.state === 'ready') dispatch(timer.start(time, settings.leadIn), time);
+    else if (busy(timer)) {
+      const due = timer.pause(time);
+      // The core may settle natural expiry instead of taking a Pause.
+      if (timer.state === 'paused') cancelSound();
+      dispatch(due, time);
+    } else if (timer.state === 'paused') timer.resume(time);
+    else if (timer.preset.questions) timer.next();
+    else {
+      timer.reset();
+      dispatch(timer.start(time, settings.leadIn), time);
+    }
+    // Land "Begin" on the clock start, not on the next 100 ms beat.
+    if (timer.state === 'preparing') setTimeout(beat, Math.max(0, timer.deadline - now()));
+    beat();
+  }
+
+  const startButton = $('start');
+  let nextGesture = null;
+  let startSeries = null;
+  let startPress = null;
+  let enterDown = null;
+  const pausePointerDown = new Map();
+  const pausePointerUp = new Map();
+  let legacyPauseClick = null;
+  let spaceDown = null;
+  let pauseKeyClick = null;
+
+  function forgetPauseRelease(press) {
+    if (pausePointerUp.get(press.type) === press) pausePointerUp.delete(press.type);
+    if (legacyPauseClick === press) legacyPauseClick = null;
+  }
+
+  function forgetPausePointer(event) {
+    pausePointerDown.delete(event.pointerId);
+    const release = pausePointerUp.get(event.pointerType);
+    if (release?.id === event.pointerId) forgetPauseRelease(release);
+  }
+
+  const sameStartPointer = (press, event) => press != null &&
+    press.pointerId === event.pointerId && press.pointerType === event.pointerType;
+
+  document.addEventListener('pointerdown', event => {
+    if (!event.isTrusted) return;
+    const primaryStart = event.button === 0 && event.isPrimary && event.composedPath().includes(startButton);
+    if (!primaryStart || !sameStartPointer(startSeries?.pointer, event)) startSeries = null;
+    startPress = primaryStart && (startSeries || room().timer.state === 'ready') ?
+      { pointerId: event.pointerId, pointerType: event.pointerType } : null;
+    if (event.button !== 0) return;
+    forgetPausePointer(event);
+    if (renderedPause && event.composedPath().includes(startButton)) {
+      pausePointerDown.set(event.pointerId, renderedPause);
+    }
+  }, true);
+  document.addEventListener('pointercancel', event => {
+    if (!event.isTrusted) return;
+    if (sameStartPointer(startPress, event)) startPress = null;
+    if (sameStartPointer(startSeries?.pointer, event)) startSeries = null;
+    forgetPausePointer(event);
+  }, true);
+  document.addEventListener('pointerup', event => {
+    if (!event.isTrusted || event.button !== 0) return;
+    const onStart = event.composedPath().includes(startButton) && !startButton.disabled;
+    if (sameStartPointer(startPress, event)) {
+      if (event.isPrimary && onStart) {
+        const press = startPress;
+        press.released = press.legacy = true;
+        // A legacy click lacks a pointer ID. Infer it only in this release turn.
+        setTimeout(() => { press.legacy = false; }, 0);
+      } else startSeries = startPress = null;
+    }
+    const owner = pausePointerDown.get(event.pointerId);
+    pausePointerDown.delete(event.pointerId);
+    if (!owner || !onStart) return;
+    const press = { id: event.pointerId, type: event.pointerType, owner };
+    // Keep the latest release per device type for a click that carries its ID.
+    pausePointerUp.set(press.type, press);
+    // A legacy MouseEvent has no pointer ID. Match only in the release turn.
+    legacyPauseClick = press;
+    setTimeout(() => { if (legacyPauseClick === press) legacyPauseClick = null; }, 0);
+  }, true);
+
+  function armPauseKeyClick(owner, down, activation = down) {
+    const press = pauseKeyClick = owner ? { owner, down, activation } : null;
+    if (press) setTimeout(() => { if (pauseKeyClick === press) pauseKeyClick = null; }, 0);
+  }
+
+  function takePauseIntent(event, count) {
+    if (!event.isTrusted) return null;
+    const legacy = event.pointerId === undefined;
+    const pointer = legacy ? count && legacyPauseClick : pausePointerUp.get(event.pointerType);
+    if (pointer && (legacy || event.pointerId === pointer.id)) {
+      forgetPauseRelease(pointer);
+      return pointer.owner;
+    }
+    if (event.detail !== 0 || event.pointerId >= 0) return null;
+    const key = pauseKeyClick;
+    pauseKeyClick = null;
+    return key && !key.down.defaultPrevented && !key.activation.defaultPrevented ? key.owner : null;
+  }
+
+  function takeStartPress(event, count) {
+    const press = startPress;
+    startPress = null;
+    if (!count || event.button !== 0 || !press?.released) return null;
+    return (event.pointerId === undefined ? press.legacy : sameStartPointer(press, event)) ? press : null;
+  }
+
+  function atAdvancedQuestion(timer) {
+    return nextGesture?.timer === timer && nextGesture.context === endContext &&
+      timer.state === 'ready' && nextGesture.question === timer.question;
+  }
+
+  startButton.addEventListener('keydown', event => {
+    enterDown = null;
+    if (event.key === ' ' && event.isTrusted && !event.repeat) {
+      spaceDown = !event.isComposing && !event.defaultPrevented && renderedPause ?
+        { owner: renderedPause, event } : null;
+    }
+    if (event.key !== 'Enter' || !event.isTrusted || event.isComposing || event.defaultPrevented) return;
+    if (event.repeat) {
+      // This button can change action after the first native Enter click.
+      event.preventDefault();
+      return;
+    }
+    const { timer } = room();
+    if (nextGesture?.enter) nextGesture = null;
+    enterDown = { event, timer, question: timer.question, state: timer.state, context: endContext };
+    armPauseKeyClick(renderedPause, event);
+  });
+  startButton.addEventListener('keyup', event => {
+    if (!event.isTrusted) return;
+    if (event.key === ' ') {
+      const press = spaceDown;
+      spaceDown = null;
+      armPauseKeyClick(!event.isComposing && document.activeElement === startButton ? press?.owner : null,
+        press?.event, event);
+      return;
+    }
+    if (event.key !== 'Enter') return;
+    enterDown = null;
+    if (nextGesture?.enter) nextGesture = null;
+  });
+  startButton.addEventListener('blur', () => {
+    enterDown = null;
+    spaceDown = null;
+    pauseKeyClick = null;
+  });
+  startButton.addEventListener('click', event => {
+    const { timer } = room();
+    const count = event.isTrusted && event.detail > 0 ? event.detail : 0;
+    const enter = Boolean(event.isTrusted && event.detail === 0 && enterDown?.timer === timer &&
+      enterDown.question === timer.question && enterDown.state === timer.state &&
+      enterDown.context === endContext && !enterDown.event.defaultPrevented);
+    enterDown = null;
+    const pause = takePauseIntent(event, count);
+    const pointer = takeStartPress(event, count);
+    const series = startSeries;
+    startSeries = null;
+    if (pause && (pause !== renderedPause || !ownsPause(pause, timer) || !busy(timer))) return;
+    // Only the next click from the same pointer can continue this Start's series.
+    // A new detail-1 click can Pause immediately, even in the same clock tick.
+    if (series && pause === series.owner && sameStartPointer(pointer, series.pointer) &&
+        count === series.count + 1) {
+      series.count = count;
+      startSeries = series;
+      return;
+    }
+    if (count > 1 && atAdvancedQuestion(timer) && count === nextGesture.count + 1) {
+      // Continue to recognize the same pointer series if it has more than two clicks.
+      nextGesture.count = count;
+      return;
+    }
+    nextGesture = null;
+    const starting = pointer && timer.state === 'ready';
+    const previous = timer.question;
+    startAction();
+    if (starting && busy(timer) && ownsPause(renderedPause, timer)) {
+      startSeries = { pointer, owner: renderedPause, count };
+    }
+    // Only a successful Next creates a guard. Room changes invalidate its context.
+    if ((count || enter) && timer.state === 'ready' && timer.question === previous + 1) {
+      nextGesture = { timer, question: timer.question, context: endContext, count, enter };
+    }
+  });
+  function questionInProgress(timer) {
+    return timer.preset.questions && (timer.state === 'running' ||
+      (timer.state === 'paused' && timer.phase === 'running'));
+  }
+
+  function stopQuestion(timer, time, due) {
+    cancelSound();
+    dispatch(due.concat(timer.stop(time)), time);
+    beat();
+  }
+
+  function repairHiddenStopFocus(stop, ownedFocus) {
+    if (!ownedFocus || !stop.hidden) return;
+    const focused = document.activeElement;
+    if ((focused !== stop && focused !== document.body) || document.querySelector('dialog[open]')) return;
+    const start = $('start');
+    if (canFocusTerminalTarget(start)) start.focus();
+    else repairTerminalFocus(stop);
+  }
+
+  $('stop').addEventListener('click', () => {
+    if (pendingConfirm || $('confirm').open || !renderedStop) return;
+    // Own the action from the label's render, not the state reached by tick.
+    const { number, timer, preset, question, context, cancel } = renderedStop;
+    const time = now();
+    const stop = $('stop');
+    const ownedFocus = document.activeElement === stop;
+    // A notification change swaps the preset object but not the round, so compare the round itself.
+    if (number !== active || timer !== room().timer || preset.id !== timer.preset.id ||
+        question !== timer.question || context !== endContext) {
+      render(time);
+      repairHiddenStopFocus(stop, ownedFocus);
+      return;
+    }
+
+    const due = timer.tick(time);
+    if (cancel) {
+      if (timer.state === 'preparing' || (timer.state === 'paused' && timer.phase === 'preparing')) {
+        stopQuestion(timer, time, due);
+      } else {
+        // Expiry won. Keep normal cue routing and require a new End click.
+        dispatch(due, time);
+        render(time);
+        syncWake();
+      }
+      repairHiddenStopFocus(stop, ownedFocus);
+      return;
+    }
+    dispatch(due, time);
+    if (due.length) {
+      render(time);
+      syncWake();
+    }
+    if (!questionInProgress(timer)) return;
+
+    const relays = preset.id === stateRelays;
+    const endLabel = relays ? 'End ' + relaySlotName(question).toLowerCase() : 'End question';
+    showConfirm(endLabel + (relays ? '?' : ' ' + question + '?'),
+      room().name + '. A running clock keeps counting while this dialog is open.',
+      endLabel, acceptedAt => {
+        // Reject a replaced room/timer or a new run, even if its question number is unchanged.
+        if (context !== endContext || room().timer !== timer ||
+          timer.preset.id !== preset.id || timer.question !== question || !questionInProgress(timer)) return;
+        const dueAtAcceptance = timer.tick(acceptedAt);
+        if (!questionInProgress(timer)) {
+          // Expiry wins. In particular, do not cancel a finish cue waiting for audio.
+          dispatch(dueAtAcceptance, acceptedAt);
+          render(acceptedAt);
+          syncWake();
+          return;
+        }
+        const stop = $('stop');
+        const restoreEndFocus = document.activeElement === stop;
+        stopQuestion(timer, acceptedAt, dueAtAcceptance);
+        if (!$('start').disabled) $('start').focus();
+        // Keep the existing final End handoff when close restored its own button.
+        else if (restoreEndFocus) repairTerminalFocus(stop);
+      }, true);
+  });
+  $('redo').addEventListener('click', () => {
+    cancelSound();
+    room().timer.redo();
+    beat();
+    $('start').focus();
+  });
+  const confirmDialog = $('confirm');
+
+  function showConfirm(title, detail, label, action, atSubmit = false) {
+    // A closed dialog can still have a native close event queued.
+    if (pendingConfirm || confirmDialog.open) return;
+    setText($('confirm-title'), title);
+    setText($('confirm-text'), detail);
+    setText($('confirm-yes'), label);
+    pendingConfirm = { action, atSubmit };
+    confirmDialog.returnValue = 'cancel';
+    confirmDialog.showModal();
+  }
+
+  $('reset').addEventListener('click', () => {
+    const { timer } = room();
+    showConfirm('Reset ' + timer.preset.title + '?',
+      timer.preset.questions ? 'This returns the room to question 1.' : 'This restores the starting duration.',
+      'Reset timer', () => {
+        cancelSound();
+        timer.reset();
+        beat();
+        $('start').focus();
+      });
+  });
+  confirmDialog.addEventListener('submit', event => {
+    // End uses the acceptance instant, not the later queued close notification.
+    if (!confirmDialog.open || !pendingConfirm?.atSubmit || event.submitter !== $('confirm-yes')) return;
+    event.preventDefault();
+    const acceptedAt = now();
+    const { action } = pendingConfirm;
+    confirmDialog.close('yes');
+    action(acceptedAt);
+  });
+  confirmDialog.addEventListener('close', () => {
+    const confirmation = pendingConfirm;
+    pendingConfirm = null;
+    if (confirmDialog.returnValue === 'yes' && !confirmation?.atSubmit) confirmation?.action();
+  });
+
+  function setPreset(id) {
+    cancelSound();
+    const entry = room();
+    // Each round type remembers this room's own notification choices.
+    const cues = entry.cuesBy[id] || cuesForNewRoom(id, entry.custom);
+    entry.cuesBy[id] = cues;
+    entry.timer = new Timer(makePreset(id, entry.custom, cues));
+    render();
+    saveSettings();
+  }
+
+  $('preset').addEventListener('change', event => {
+    if (event.target.value === 'custom') {
+      event.target.value = room().timer.preset.id;
+      openCustom();
+    } else setPreset(event.target.value);
+  });
+  function openCustom() {
+    const { custom: config } = room();
+    $('hours').value = Math.floor(config.total / 3600);
+    $('minutes').value = Math.floor(config.total / 60) % 60;
+    $('seconds').value = config.total % 60;
+    for (const input of $('custom-form').querySelectorAll('[name=mark]')) input.checked = config.marks.includes(Number(input.value));
+    setText($('custom-error'), '');
+    $('custom').showModal();
+  }
+  $('custom-open').addEventListener('click', openCustom);
+  $('custom-cancel').addEventListener('click', () => $('custom').close());
+  $('custom-form').addEventListener('submit', event => {
+    event.preventDefault();
+    const total = Number($('hours').value) * 3600 + Number($('minutes').value) * 60 + Number($('seconds').value);
+    const marks = new FormData(event.currentTarget).getAll('mark').map(Number);
+    try { makePreset('custom', { total, marks }); }
+    catch (error) { setText($('custom-error'), error.message); return; }
+    room().custom = { total, marks };
+    delete room().cuesBy.custom; // New custom warnings become the custom defaults.
+    $('custom').close();
+    setPreset('custom');
+  });
+
+  function toggleMute() {
+    settings.muted = !settings.muted;
+    if (settings.muted) cancelSound();
+    else retireSoundTest();
+    applySettings();
+    render();
+    saveSettings();
+  }
+  $('mute').addEventListener('click', toggleMute);
+  $('test-sound').setAttribute('aria-describedby', 'audio-status');
+  $('test-sound').addEventListener('click', () => {
+    // Read the selected model, not the disabled flag or an old render.
+    if (live(room().timer)) return;
+    const test = { status: 'Waiting for browser audio.' };
+    const requested = now();
+    const selected = active;
+    const setStatus = status => {
+      test.status = status;
+      renderSoundTest();
+    };
+    const play = () => {
+      if (currentTest !== test || selected !== active || live(room().timer)) return;
+      if (settings.muted || !settings.volume) return setStatus('No sample played. Audio is muted or at zero volume.');
+      if (timerCueHasChannel()) return setStatus('No sample played. Timer cue has priority.');
+      if (now() - requested > 1500 || !audio.ready) return setStatus('No sample played. Try Test sound again.');
+      try {
+        sampleOwnsAudio = true;
+        playShown({ tone: 'test', label: 'Sound test', full: 'Sound test.', kind: 'test' });
+        setStatus('Sample requested. Confirm you heard it.');
+      } catch {
+        retireSoundTest();
+        currentTest = test;
+        setStatus('No sample confirmed. Try Test sound again.');
+      }
+    };
+    currentTest = test;
+    renderSoundTest();
+    if (settings.muted || !settings.volume || timerCueHasChannel() || audio.ready || !audio.pending) play();
+    else audio.pending.then(play);
+    setTimeout(() => {
+      if (currentTest !== test) return;
+      currentTest = null;
+      renderSoundTest();
+    }, 2200);
+  });
+  // A genuine click works for touch, keyboard, and mouse activation. Never try on load.
+  document.addEventListener('click', event => {
+    // End-dialog choices must not unlock or retry audio.
+    if (pendingConfirm?.atSubmit && event.target.closest?.('dialog') === confirmDialog) return;
+    if (event.target?.closest?.('#test-sound') && live(room().timer)) return;
+    if (event.isTrusted && !audio.ready) audio.unlock();
+  }, true);
+
+  // ---------- Audio options ----------
+  function openAudioOptions() {
+    $('audio-options').showModal();
+    renderAudio();
+  }
+  $('audio-open').addEventListener('click', openAudioOptions);
+  $('audio-open-2').addEventListener('click', openAudioOptions);
+  for (const [value, label] of Object.entries(SOUND_STYLES)) $('sound-style').append(new Option(label, value));
+
+  function preview(event, options, what) {
+    const status = $('preview-status');
+    if (live(room().timer)) return setText(status, 'Previews are off while this room\'s clock is live.');
+    if (settings.muted || !settings.volume) return setText(status, 'Audio is muted or at zero volume.');
+    const go = () => {
+      if (!audio.ready) return setText(status, 'Browser audio is not ready. Try again.');
+      if (timerCueHasChannel()) return setText(status, 'A timer cue is playing. Try again.');
+      try {
+        sampleOwnsAudio = true;
+        playShown(event, options);
+        setText(status, 'Playing ' + what + '.');
+      } catch { setText(status, 'Could not play the preview.'); }
+    };
+    if (audio.ready) go();
+    else if (audio.pending) audio.pending.then(go);
+    else { audio.unlock(); (audio.pending || Promise.resolve()).then(go); }
+  }
+  $('preview-voice').addEventListener('click', () => preview(
+    { tone: 'five', label: 'Five minutes', full: 'Five minutes remaining.', kind: 'preview' },
+    { style: 'none', voice: true }, 'the voice'));
+  $('preview-style').addEventListener('click', () => preview(
+    { tone: 'finish', label: 'Time', full: 'Time. Pencils down.', kind: 'preview' }, {}, 'the ' + settings.cueStyle + ' wording'));
+  $('preview-sound').addEventListener('click', () => preview(
+    { tone: 'five', label: 'Five minutes', full: 'Five minutes remaining.', kind: 'preview' },
+    { voice: false }, 'the sound'));
+  $('voice-pick').addEventListener('change', event => {
+    settings.voiceURI = event.target.value;
+    applySettings();
+    saveSettings();
+  });
+  for (const radio of document.querySelectorAll('[name=cue-style]')) {
+    radio.addEventListener('change', () => {
+      settings.cueStyle = radio.value === 'full' ? 'full' : 'short';
+      applySettings();
+      saveSettings();
+    });
+  }
+
+  $('settings-open').addEventListener('click', () => {
+    $('settings').showModal();
+    renderAudio();
+    syncWake();
+  });
+  $('about-open').addEventListener('click', () => $('about').showModal());
+  window.speechSynthesis?.addEventListener?.('voiceschanged', renderAudio);
+  for (const [id, setting, parse] of [
+    ['theme', 'theme', el => el.value], ['volume', 'volume', el => Number(el.value)],
+    ['voice', 'voice', el => el.checked], ['lead-in', 'leadIn', el => Number(el.value)],
+    ['wake', 'wake', el => el.checked], ['sound-style', 'sound', el => el.value],
+    ['contrast', 'contrast', el => el.checked], ['colorblind-check', 'colorblind', el => el.checked]
+  ]) {
+    $(id).addEventListener(id === 'volume' ? 'input' : 'change', event => {
+      settings[setting] = parse(event.target);
+      if (setting === 'volume' && !settings.volume) cancelSound();
+      applySettings();
+      saveSettings();
+      syncWake();
+    });
+  }
+
+  $('colorblind').addEventListener('click', () => {
+    settings.colorblind = !settings.colorblind;
+    applySettings();
+    saveSettings();
+  });
+
+  // ---------- Profiles, my defaults, export / import ----------
+  function applyProfile(name) {
+    const source = name === 'mine' ? myDefaults?.settings : PROFILES[name];
+    if (!source) return;
+    for (const k of profileKeys) if (Object.hasOwn(source, k)) settings[k] = source[k];
+    if (name !== 'mine') { settings.voiceURI = ''; settings.contrast = false; }
+    settings.profile = name;
+    // Every room takes the profile's notification choices; each room can be changed again afterwards.
+    for (const entry of models.values()) {
+      const p = entry.timer.preset;
+      entry.cuesBy = { [p.id]: cuesForNewRoom(p.id, entry.custom, name) };
+      entry.timer.setPreset(makePreset(p.id, entry.custom, entry.cuesBy[p.id]));
+    }
+    notifyKey = queueKey = rulerKey = '';
+    applySettings();
+    saveSettings();
+    render();
+    setText($('profile-status'), 'Using the ' + ({ recommended: 'Recommended', legacy: 'Legacy (MAO Timers)', mine: 'My defaults' })[name] + ' profile.');
+  }
+  for (const radio of document.querySelectorAll('[name=profile]')) {
+    radio.addEventListener('change', () => { if (radio.checked) applyProfile(radio.value); });
+  }
+  $('reset-recommended').addEventListener('click', () => applyProfile('recommended'));
+  $('save-mine').addEventListener('click', () => {
+    const snapshot = {};
+    for (const k of profileKeys) snapshot[k] = settings[k];
+    myDefaults = { saved: new Date().toISOString(), settings: snapshot, cues: { ...room().cuesBy } };
+    try { localStorage.setItem(mineKey, JSON.stringify(myDefaults)); } catch { /* Kept for this session only. */ }
+    settings.profile = 'mine';
+    applySettings();
+    saveSettings();
+    setText($('profile-status'), 'Saved. New rooms now start from My defaults.');
+  });
+
+  function exportData() {
+    const rooms = Array.from(models.values(), ({ timer, custom, name, cuesBy }) => ({ id: timer.preset.id, custom, name, cues: cuesBy }));
+    return { format: 'mu-alpha-theta-timer-settings', version: 2, exported: new Date().toISOString(),
+      settings: { ...settings, rooms }, myDefaults };
+  }
+  $('export-settings').addEventListener('click', () => {
+    try {
+      const blob = new Blob([JSON.stringify(exportData(), null, 2)], { type: 'application/json' });
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = 'mu-alpha-theta-timer-settings.json';
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 4000);
+      setText($('profile-status'), 'Settings file saved. Import it on each room computer.');
+    } catch { setText($('profile-status'), 'This browser could not save the file.'); }
+  });
+  $('import-settings').addEventListener('click', () => $('import-file').click());
+
+  // Returns an error message, or '' when the data was applied (the page then reloads with it).
+  function importData(data) {
+    if (!data || data.format !== 'mu-alpha-theta-timer-settings' || typeof data.settings !== 'object' || !data.settings) {
+      return 'That file is not a Mu Alpha Theta Timer settings file.';
+    }
+    try {
+      localStorage.setItem(key, JSON.stringify(data.settings));
+      if (data.myDefaults) localStorage.setItem(mineKey, JSON.stringify(data.myDefaults));
+    } catch { return 'Settings could not be stored in this browser.'; }
+    location.reload();
+    return '';
+  }
+  $('import-file').addEventListener('change', async event => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    let data = null;
+    try { data = JSON.parse(await file.text()); } catch { /* Reported below. */ }
+    const error = importData(data);
+    if (error) setText($('profile-status'), error);
+  });
+
+  function wakeAvailable() {
+    return typeof navigator.wakeLock?.request === 'function';
+  }
+
+  function renderWake() {
+    if (!$('settings').open) return;
+    const state = wakeAttempt?.state;
+    setText($('wake-status'), !settings.wake ? 'Screen wake lock is off.' : !wakeAvailable() ?
+      'Not available here. Set Auto-Lock or sleep manually if needed.' :
+      document.visibilityState !== 'visible' ? 'Screen wake lock is inactive while this page is hidden.' :
+      state === 'pending' ? 'Requesting a screen wake lock.' :
+      state === 'active' ? 'Screen wake lock is active.' :
+      state === 'denied' ? 'The browser did not grant a screen wake lock. Check browser or power settings.' :
+      state === 'released' ? 'The browser released the screen wake lock.' :
+      'Wake lock is requested while any room is preparing or running.');
+  }
+
+  function releaseWake(lock) {
+    if (lock && !lock.released) lock.release().catch(() => {});
+  }
+
+  async function requestWake(attempt) {
+    let lock;
+    try {
+      lock = await navigator.wakeLock.request('screen');
+    } catch {
+      if (wakeAttempt === attempt) {
+        attempt.state = 'denied';
+        syncWake();
+      }
+      return;
+    }
+
+    // A new eligibility period may already own a request or a lock.
+    if (wakeAttempt !== attempt || !shouldHold()) {
+      releaseWake(lock);
+      if (wakeAttempt === attempt) syncWake();
+      return;
+    }
+
+    if (lock.released) {
+      attempt.state = 'released';
+    } else {
+      attempt.lock = lock;
+      attempt.state = 'active';
+      lock.addEventListener('release', () => {
+        if (wakeAttempt !== attempt || attempt.lock !== lock) return;
+        attempt.lock = null;
+        attempt.state = 'released';
+        syncWake();
+      }, { once: true });
+    }
+    renderWake();
+  }
+
+  function syncWake() {
+    if (!shouldHold() || !wakeAvailable()) {
+      const lock = wakeAttempt?.lock;
+      wakeAttempt = null; // Retire ownership before releasing or settling.
+      releaseWake(lock);
+    } else if (!wakeAttempt) {
+      // Keep denied and released attempts until the next eligibility period.
+      wakeAttempt = { state: 'pending', lock: null };
+      requestWake(wakeAttempt);
+    }
+    renderWake();
+  }
+
+  // Large layout is operator intent. Fullscreen is a separately owned browser state.
+  let projectionWanted = false;
+  let projectionIntent = 0;
+  let projectorFullscreen = false;
+  let projectionOperation = null;
+
+  function observeProjection() {
+    const rootIsFullscreen = document.fullscreenElement != null &&
+      document.fullscreenElement === document.documentElement;
+    const op = projectionOperation;
+    if (op?.kind === 'enter' && op.lostAt === null) {
+      if (rootIsFullscreen) op.sawRoot = true;
+      else if (op.sawRoot) op.lostAt = projectionIntent;
+    }
+    if (projectorFullscreen && !rootIsFullscreen) {
+      projectorFullscreen = false;
+      // Browser exit closes the owned view. Our own pending exit is already
+      // accounted for, and must not cancel a newer windowed view.
+      if (op?.kind !== 'exit') projectionWanted = false;
+    }
+    return rootIsFullscreen;
+  }
+
+  function renderProjection() {
+    const button = $('project');
+    const layout = document.body.classList;
+    if (layout.contains('projecting') !== projectionWanted) {
+      layout.toggle('projecting', projectionWanted);
+      button.setAttribute('aria-pressed', String(projectionWanted));
+      syncOperatorReadbackVisibility();
+      // Only refresh the terminal copy when switching layouts, not the clock or focus.
+      const { timer } = room();
+      const s = timer.snapshot(now());
+      if (isFinalQuestion(timer.preset, s)) renderFinalQuestionLabels(s, timer.preset.id === stateRelays);
+    }
+    const op = projectionOperation;
+    const closing = projectorFullscreen && op?.kind === 'exit';
+    const opening = op?.kind === 'enter';
+    let label = closing ? 'Projector (fullscreen closing)' :
+      projectorFullscreen ? 'Exit fullscreen' : 'Projector';
+    if (projectionWanted) {
+      label = closing ? 'Exit projector (fullscreen closing)' :
+        projectorFullscreen ? 'Exit projector (fullscreen)' :
+        opening ? 'Exit projector (opening fullscreen)' : 'Exit projector (windowed)';
+    }
+    setText(button, label);
+  }
+
+  function settleProjection(op, succeeded) {
+    if (projectionOperation !== op) return;
+    const rootIsFullscreen = observeProjection();
+    projectionOperation = null;
+    if (op.kind === 'enter' && succeeded) {
+      if (rootIsFullscreen && op.lostAt === null) {
+        projectorFullscreen = true;
+        // A canceled entry can still be granted. Unwind only our own entry.
+        if (!projectionWanted) beginProjectionOperation('exit');
+      } else if (projectionIntent === (op.lostAt ?? op.intent)) {
+        // A successful entry already lost before its promise callback.
+        projectionWanted = false;
+      }
+    }
+    renderProjection();
+  }
+
+  function beginProjectionOperation(kind) {
+    if (projectionOperation || (kind === 'exit' &&
+      (!projectorFullscreen || document.fullscreenElement !== document.documentElement))) return;
+    const op = { kind, intent: projectionIntent, sawRoot: false, lostAt: null };
+    projectionOperation = op;
+    try {
+      const result = kind === 'enter' ?
+        document.documentElement.requestFullscreen() : document.exitFullscreen();
+      Promise.resolve(result).then(
+        () => settleProjection(op, true),
+        () => settleProjection(op, false)
+      );
+    } catch {
+      settleProjection(op, false);
+    }
+  }
+
+  function project() {
+    observeProjection();
+    if (!projectionWanted && projectorFullscreen && !projectionOperation) {
+      // The browser kept fullscreen after an exit attempt. Retry on demand.
+      beginProjectionOperation('exit');
+    } else {
+      projectionWanted = !projectionWanted;
+      projectionIntent++;
+      if (!projectionWanted && projectorFullscreen && !projectionOperation) {
+        beginProjectionOperation('exit');
+      } else if (projectionWanted && !projectionOperation && !document.fullscreenElement &&
+        document.fullscreenEnabled !== false && typeof document.documentElement.requestFullscreen === 'function' &&
+        typeof document.exitFullscreen === 'function') {
+        // Only a fresh gesture starts an entry. Reentry during an exit keeps
+        // the large layout windowed; awaiting the exit can lose activation.
+        beginProjectionOperation('enter');
+      }
+    }
+    renderProjection();
+  }
+  document.addEventListener('fullscreenchange', () => {
+    observeProjection();
+    renderProjection();
+  });
+  $('project').addEventListener('click', project);
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') {
+      // Leave native dialog cancellation and browser fullscreen Escape alone.
+      if (!event.defaultPrevented && !document.querySelector('dialog[open]')) {
+        const rootIsFullscreen = observeProjection();
+        if (projectionWanted && !(rootIsFullscreen &&
+          (projectorFullscreen || (projectionOperation?.sawRoot && projectionOperation.lostAt === null)))) {
+          projectionWanted = false;
+          projectionIntent++;
+        }
+        renderProjection();
+      }
+      return;
+    }
+    if (event.repeat || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
+      document.querySelector('dialog[open]') || event.target.closest?.('select, input, textarea, a, [contenteditable]')) return;
+    const k = event.key.toLowerCase();
+    if (k === ' ') {
+      // Focused controls own Space. Let the browser deliver any activation click.
+      if (event.defaultPrevented || $('start').disabled ||
+        event.target.closest?.('button, summary, audio[controls], video[controls], [role~="button"]')) return;
+      event.preventDefault();
+      if (event.isTrusted && !audio.ready) audio.unlock();
+      startAction();
+    } else if (k === 'f' && !event.defaultPrevented) project();
+    else if (k === 'm') toggleMute();
+  });
+
+  document.addEventListener('visibilitychange', beat);
+  window.addEventListener('pageshow', beat);
+  window.addEventListener('beforeinstallprompt', event => {
+    event.preventDefault();
+    installPrompt = event;
+    $('install').hidden = false;
+  });
+  $('install').addEventListener('click', async () => {
+    const prompt = installPrompt;
+    installPrompt = null;
+    $('install').hidden = true;
+    try { await prompt?.prompt(); } catch { /* Browser install menu remains available. */ }
+  });
+  window.addEventListener('appinstalled', () => { installPrompt = null; $('install').hidden = true; });
+  // The single-file download has no service worker; the hosted site caches itself for offline use.
+  if (!window.MAT_SINGLE_FILE && location.protocol !== 'file:' && navigator.serviceWorker) {
+    navigator.serviceWorker.register('./sw.js').then(() => navigator.serviceWorker.ready).then(() => {
+      setText($('offline-status'), 'Site files are cached for offline use on this device.');
+    }).catch(() => {
+      setText($('offline-status'), 'Offline cache did not start. Keep a local copy as a backup.');
+    });
+  } else if (window.MAT_SINGLE_FILE) {
+    setText($('offline-status'), 'This single file works offline. Keep it on the device and double-click to open.');
+  }
+
+  // Read-only hooks for automated checks (no effect on timing).
+  window.MATTimerDebug = Object.freeze({
+    cueLog, settings, rooms: () => Array.from(models, ([id, e]) => ({ id, name: e.name, preset: e.timer.preset.id,
+      state: e.timer.state, cues: e.timer.preset.cues, schedule: e.timer.preset.schedule })),
+    active: () => active, exportData, importData, myDefaults: () => myDefaults
+  });
+
+  applySettings();
+  beat();
+  setInterval(beat, 100);
+})();

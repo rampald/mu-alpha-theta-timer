@@ -2,6 +2,8 @@
  * Merged base: t8327 core + t10046 (State Mental Math), t10562 (State Speed Math), t10633 (State Community Service Q&A).
  * t55502 (Dec 19 2026): short/full cue wording, ordinals, per-room notification choices,
  * visual-only cues, Ready/Begin lead-in of 0/3/5 seconds, cue changes while a clock runs.
+ * t56703 (Dec 19 2026): State Speed/Mental warnings 1 min + 15 s, State Relays 2-minute-round option,
+ * Community Service Q&A removed, Tiebreaker round, save/restore of a running room (resume after reload).
  */
 (function (root, factory) {
   const core = factory();
@@ -11,24 +13,30 @@
   'use strict';
 
   const stateRelays = 'state-2027-math-relays';
-  const stateServiceQuestions = 'state-2027-community-service-qa';
+  // t56703 (Derek, Dec 19 5:20 PM): State Math Relays can also run as 2-minute rounds, like the old Relay.
+  const stateRelayRounds = 'state-2027-math-relays-rounds';
   const titles = {
     team: 'Team', individual: 'Individual', hustle: 'Hustle', ciphering: 'Ciphering',
     relay: 'Relay', speed: 'Speed Math', mental: 'Mental Math', continuous: 'Continuous',
-    custom: 'Custom',
+    custom: 'Custom', tiebreaker: 'Tiebreaker',
     'state-2027-ciphering': 'State 2027 Ciphering (Review Candidate)',
     [stateRelays]: 'State 2027 Math Relays (Review Candidate)',
+    [stateRelayRounds]: 'State 2027 Math Relays - 2-minute rounds (Review Candidate)',
     'state-2027-mental-math': 'State 2027 Mental Math (Review Candidate)',
-    'state-2027-speed-math': 'State 2027 Speed Math (Review Candidate)',
-    [stateServiceQuestions]: 'State 2027 Community Service Q&A'
+    'state-2027-speed-math': 'State 2027 Speed Math (Review Candidate)'
   };
   // Menu groups for the preset selector. Every id in titles appears exactly once.
+  // t56703: Community Service Q&A removed entirely (Derek, Dec 19 5:20 PM).
   const groups = [
     ['Classic competition rounds', ['team', 'individual', 'ciphering', 'relay', 'hustle', 'speed', 'mental']],
-    ['State 2027 (review candidates - verify before use)', ['state-2027-ciphering', stateRelays,
-      'state-2027-mental-math', 'state-2027-speed-math', stateServiceQuestions]],
-    ['Practice and custom', ['continuous', 'custom']]
+    ['State 2027 (review candidates - verify before use)', ['state-2027-ciphering', stateRelays, stateRelayRounds,
+      'state-2027-mental-math', 'state-2027-speed-math']],
+    ['Tiebreaker, practice and custom', ['tiebreaker', 'continuous', 'custom']]
   ];
+  const isRelays = id => id === stateRelays || id === stateRelayRounds;
+  // Tiebreaker: one short round, default 1 minute, editable from 10 s to 60 min, 15-second warning.
+  const tiebreakDefault = 60;
+  const tiebreakSeconds = value => Number.isInteger(value) && value >= 10 && value <= 3600 ? value : tiebreakDefault;
   const profiles = {
     team:       { total: 240,   segment: 60,  questions: 15, unit: 'Minute', marks: [15] },
     individual: { total: 3600,                                            marks: [900, 300, 60] },
@@ -38,27 +46,27 @@
     'state-2027-ciphering': { total: 180, segment: 60, questions: 10, unit: 'Minute', marks: [] },
     // Practice plus nine counted slots. Submission landmarks are not cues.
     [stateRelays]: { total: 360, questions: 10, marks: [] },
-    // Judges' two-minute Q&A after their own Start (t10633). No in-period warnings.
-    [stateServiceQuestions]: { total: 120, marks: [] },
+    // The same slots run as three 2-minute rounds, with the old Relay's 15-second warning (t56703).
+    [stateRelayRounds]: { total: 360, segment: 120, questions: 10, unit: 'Round', marks: [15] },
     relay:      { total: 360,   segment: 120, questions: 10, unit: 'Round',  marks: [15] },
     speed:      { total: 900,                                             marks: [60, 15] },
-    // No configured interim warnings for this review preset (t10562).
-    'state-2027-speed-math': { total: 900, marks: [] },
+    // t56703 (Derek): same warnings as the old Speed Math, 1 min and 15 s.
+    'state-2027-speed-math': { total: 900, marks: [60, 15] },
     mental:     { total: 480,                                             marks: [60, 15] },
-    // One warning with 1:15 left (t10046).
-    'state-2027-mental-math': { total: 480, marks: [75] },
+    // t56703 (Derek): same warnings as the old Mental Math, 1 min and 15 s (the lone 1:15 is gone).
+    'state-2027-mental-math': { total: 480, marks: [60, 15] },
     continuous: { total: 21600, segment: 60,                unit: 'Minute', marks: [15] }
   };
 
-  // Time-left warnings a room can choose. 75 s exists for State Mental Math.
-  const markList = [900, 600, 300, 180, 120, 75, 60, 30, 15];
+  // Time-left warnings a room can choose.
+  const markList = [900, 600, 300, 180, 120, 60, 30, 15];
   const markInfo = {
     900: ['Fifteen minutes', 'early', 'quarter', '15 min'],
     600: ['Ten minutes', 'early', 'quarter', '10 min'],
     300: ['Five minutes', 'notice', 'five', '5 min'],
     180: ['Three minutes', 'notice', 'five', '3 min'],
     120: ['Two minutes', 'notice', 'five', '2 min'],
-    75: ['One minute fifteen seconds', 'notice', 'five', '1 min 15 s'],
+
     60: ['One minute', 'attention', 'minute', '1 min'],
     30: ['Thirty seconds', 'attention', 'minute', '30 s'],
     15: ['Fifteen seconds', 'urgent', 'seconds', '15 s']
@@ -93,6 +101,7 @@
       custom.total > 359999 || !Array.isArray(custom.marks))) {
       throw new RangeError('Set a time from 00:00:01 to 99:59:59.');
     }
+    if (id === 'tiebreaker') return { total: tiebreakSeconds(custom?.tiebreak), marks: [15] };
     return id === 'custom'
       ? { total: custom.total, marks: markList.filter(mark => custom.marks.includes(mark)) }
       : profiles[id];
@@ -348,8 +357,69 @@
     }
   }
 
+  // ---------- t56703: resume after reload ----------
+  // A room's run is saved as plain data. A running clock is anchored to wall time (Date.now), because the
+  // page's steady clock starts again from zero after a reload. The cursor is saved with every cue, so a cue
+  // that already fired is never fired again after a reload.
+  const runStates = ['ready', 'preparing', 'running', 'paused', 'stopped', 'finished'];
+  const stages = ['normal', 'early', 'notice', 'attention', 'urgent', 'finished'];
+
+  function saveRun(timer, mono, wall) {
+    const p = timer.preset;
+    const last = timer.last;
+    const run = {
+      v: 1, id: p.id, total: p.total, n: p.schedule.length, state: timer.state, question: timer.question,
+      cursor: timer.cursor, elapsed: timer.elapsed, stage: timer.stage, segIndex: timer.segIndex,
+      leadMs: timer.leadMs, phase: timer.phase, held: timer.held,
+      last: last ? { kind: last.kind, label: last.label, stage: last.stage, key: last.key, full: last.full, audio: last.audio } : null
+    };
+    if (timer.state === 'running' || timer.state === 'preparing') run.deadlineWall = timer.deadline - mono + wall;
+    return run;
+  }
+
+  const isInt = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
+  const isNum = (v, lo, hi) => typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi;
+
+  // Puts a saved run back into a fresh Timer for the same preset. Returns false (timer untouched) when the
+  // data does not fit this preset exactly.
+  function restoreRun(timer, run, mono, wall) {
+    const p = timer.preset;
+    const totalMs = p.total * 1000;
+    if (!run || typeof run !== 'object' || run.v !== 1 || run.id !== p.id || run.total !== p.total) return false;
+    if (!runStates.includes(run.state) || !isInt(run.question, 1, Math.max(1, p.questions))) return false;
+    if (!isNum(run.elapsed, 0, totalMs) || !isInt(run.cursor, 0, p.schedule.length)) return false;
+    const live = run.state === 'running' || run.state === 'preparing';
+    if (live && !isNum(run.deadlineWall, 0, 1e15)) return false;
+    if (run.state === 'paused' && (!['running', 'preparing'].includes(run.phase) || !isNum(run.held, 0, Math.max(totalMs, 10000)))) return false;
+    timer.reset();
+    timer.question = run.question;
+    if (run.state === 'ready') return true;
+    timer.state = run.state;
+    timer.elapsed = run.elapsed;
+    timer.stage = stages.includes(run.stage) ? run.stage : 'normal';
+    timer.segIndex = isInt(run.segIndex, 0, p.count) ? run.segIndex : 0;
+    timer.leadMs = isNum(run.leadMs, 0, 10000) ? run.leadMs : 0;
+    timer.phase = run.state === 'paused' ? run.phase : null;
+    timer.held = run.state === 'paused' ? run.held : 0;
+    if (live) timer.deadline = run.deadlineWall - wall + mono;
+    const l = run.last;
+    timer.last = l && typeof l === 'object' && typeof l.label === 'string'
+      ? cue(0, String(l.kind || ''), l.label, stages.includes(l.stage) ? l.stage : 'normal', '', String(l.key || ''), typeof l.full === 'string' ? l.full : l.label, l.audio !== false)
+      : null;
+    if (run.n === p.schedule.length) timer.cursor = run.cursor;
+    else {
+      // The cue choices changed since the save: every cue at or before the saved clock reading counts as done.
+      let cursor = 0;
+      while (cursor < p.schedule.length && p.schedule[cursor].at * 1000 <= run.elapsed && p.schedule[cursor].kind !== 'finish') cursor++;
+      timer.cursor = cursor;
+    }
+    if (run.state === 'finished' || run.state === 'stopped') timer.cursor = run.state === 'finished' ? p.schedule.length : timer.cursor;
+    return true;
+  }
+
   return Object.freeze({
     titles: Object.freeze(titles), groups, makePreset, defaultCustom, defaultCues, normalizeCues, cueOptions,
-    markList, ordinal, cardinal, format, Timer
+    markList, ordinal, cardinal, format, Timer, saveRun, restoreRun, isRelays, stateRelays, stateRelayRounds,
+    tiebreakSeconds, tiebreakDefault
   });
 });

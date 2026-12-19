@@ -27,6 +27,7 @@
       <button id="audio-open" type="button">Audio options</button>
       <button id="settings-open" type="button">Settings</button>
       <button id="project" type="button" aria-pressed="false">Projector</button>
+      <button id="popout" type="button" aria-pressed="false" title="Open a second window with only the big clock for the projector. Controls stay here.">Projector window</button>
       <button id="about-open" type="button">About</button>
     </nav>
   </header>
@@ -49,6 +50,7 @@
             <div class="stage-flags"><span id="muted-flag" class="state-tag muted-flag" hidden>AUDIO MUTED</span><span id="state-tag" class="state-tag" data-tag="ready"><span class="tag-icon" aria-hidden="true">&#9675;</span><span id="state-tag-text">READY</span></span>
             <span id="status" class="badge" role="status">Ready</span></div>
           </div>
+          <p id="popout-wait" class="popout-wait" hidden>Waiting for the control window&hellip; Keep the timer page open on the laptop.</p>
           <div class="cue-row"><div id="cue-banner" class="cue-banner" aria-hidden="true"></div></div>
           <div class="clock">
             <p id="counter" class="counter"></p>
@@ -70,6 +72,7 @@
           <button id="stop" type="button" hidden>End question</button>
           <button id="redo" type="button" hidden>Redo last question</button>
           <button id="reset" type="button" disabled>Reset</button>
+          <button id="tiebreak" type="button">Tiebreaker (01:00)</button>
         </div>
         <div id="proctor-note" class="proctor-note" hidden><span id="proctor-note-text" role="status"></span><button id="proctor-note-dismiss" type="button">Dismiss</button></div>
       </section>
@@ -136,6 +139,10 @@
       <label class="field-label" for="lead-in">Ready countdown before the clock starts</label>
       <select id="lead-in"><option value="0">Off</option><option value="3">3 seconds</option><option value="5">5 seconds</option></select>
       <p class="muted">Says "Ready." with a large 3-2-1 on screen, then "Begin." exactly when the clock starts.</p>
+      <fieldset class="tiebreak-set"><legend>Tiebreaker length</legend>
+        <div class="duration"><label>Minutes <input id="tiebreak-min" type="number" min="0" max="60" step="1"></label><label>Seconds <input id="tiebreak-sec" type="number" min="0" max="59" step="1"></label></div>
+        <p id="tiebreak-status" class="muted" role="status">One click on Tiebreaker runs Ready, 3-2-1, Begin, a 15-second warning and Time. Saved with My defaults.</p>
+      </fieldset>
       <label class="check"><input type="checkbox" id="wake"> Keep the screen awake while a timer runs</label>
       <p id="wake-status" class="muted"></p>
       <div class="dialog-actions"><button class="primary">Done</button></div>
@@ -159,7 +166,7 @@
       <label class="field-label" for="volume">Volume <output id="volume-value" for="volume">75%</output></label>
       <input id="volume" type="range" min="0" max="100" value="75">
       <p id="preview-status" class="muted" role="status"></p>
-      <p class="muted">Every cue always shows on screen, and a sound plays only while its cue can be seen (never while this page is hidden). "Begin" and "Time" are spoken on the clock instant. Sounds are made by the browser, so they work offline.</p>
+      <p class="muted">Every cue always shows on screen automatically, and its sound always plays too: also when this page is hidden, scrolled or a dialog is open. If the clock is out of view, the cue also shows in a strip at the top of the window; while the page is hidden the tab title shows it, and the page lists what happened when you come back. A cue can be set to Visual only; there is no sound-only setting. "Begin" and "Time" are spoken on the clock instant. Sounds are made by the browser, so they work offline. Browsers allow sound only after a first tap on the page.</p>
       <div class="dialog-actions"><button class="primary">Done</button></div>
     </form>
   </dialog>
@@ -199,7 +206,9 @@
       <h2 id="about-title">About this timer</h2>
       <p>Inspired by MAO Timers by Matthew Zhu (mz496) for the FAMAT Student Delegates (2014).</p>
       <p>Presets model the legacy app. Use the timing instructions for your specific event as the source of truth.</p>
-      <p>Use Projector or press F to toggle the large display. If the browser cannot enter fullscreen, the large display stays in the window. Exit it using the same control, or press Escape when no dialog is open.</p>
+      <p>Projector window opens a second window with only the big clock and cue strip, for the projector; the controls stay on this screen, and closing that window never stops a clock. Click it (or press F in it) for fullscreen.</p>
+      <p>Rooms are saved as they run: after a reload, a crash or reopening the page, every room comes back where it was, with a "Resumed" note, and no cue is repeated.</p>
+      <p>Use Projector or press F to toggle the large display on this screen. If the browser cannot enter fullscreen, the large display stays in the window. Exit it using the same control, or press Escape when no dialog is open.</p>
       <p id="offline-status" class="muted">For offline use, keep all site files together and open index.html, or use the single-file download.</p>
       <p>To install from a hosted copy, use your browser's install menu. On iPad, use Safari's Share menu and choose Add to Home Screen.</p>
       <div class="dialog-actions"><button id="install" type="button" hidden>Install app</button><button class="primary">Done</button></div>

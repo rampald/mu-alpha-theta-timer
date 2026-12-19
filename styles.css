@@ -468,3 +468,19 @@ body.projecting .recipe { display: none; }
 .proctor-note button { flex: none; min-height: 2.2rem; }
 /* Astra I09: white on FAMAT orange was about 3.4 to 1. Near-black on the same orange is about 5.7 to 1. */
 [data-design="scoreboard"]:not([data-contrast="true"]) .primary { color: #140600; }
+
+/* ---------- t56703: pop-out projector window, tiebreaker, settings ---------- */
+body.popout .masthead, body.popout .room-strip, body.popout .rail, body.popout .controls, body.popout .proctor-note,
+body.popout .foot, body.popout .recipe, body.popout dialog, body.popout #scoring-window, body.popout #relays-landmarks { display: none !important; }
+body.popout .workspace { width: 100%; margin: 0; padding: 0; max-width: none; }
+body.popout .layout { grid-template-columns: minmax(0, 1fr); gap: 0; }
+body.popout .main-column { min-height: 100dvh; }
+body.popout .stage { min-height: 100dvh; border-radius: 0; margin: 0; cursor: zoom-in; }
+body.popout .stage-room { pointer-events: none; }
+body.popout .digits { font-size: min(30cqw, 52vh, 34rem); }
+body.popout .digits.long { font-size: min(20cqw, 44vh, 28rem); }
+.popout-wait { margin: .4rem 0; padding: .45rem .8rem; border-radius: .5rem; font-weight: 700;
+  background: #fff3c4; color: #1d1d1d; border: 2px solid #7a5a00; }
+#tiebreak { white-space: nowrap; }
+.tiebreak-set .duration { display: flex; gap: .8rem; flex-wrap: wrap; }
+.tiebreak-set input { width: 5rem; }

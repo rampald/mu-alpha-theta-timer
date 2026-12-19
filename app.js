@@ -7,13 +7,22 @@
  */
 
 (() => {
-  const { titles, groups, defaultCustom, defaultCues, normalizeCues, cueOptions, makePreset, format, Timer } = TimerCore;
+  const { titles, groups, defaultCustom, defaultCues, normalizeCues, cueOptions, makePreset, format, Timer,
+    saveRun, restoreRun, isRelays, stateRelayRounds, tiebreakSeconds, tiebreakDefault } = TimerCore;
   const $ = id => document.getElementById(id);
+  const channelName = 'mat-timer-projector';
+  // t56703: the pop-out projector window runs this same page with ?view=projector. It owns no clock: it only
+  // draws what the control window sends, so closing it can never stop or change a round.
+  let viewParam = '';
+  try { viewParam = new URLSearchParams(location.search).get('view') || ''; } catch { /* No query string support. */ }
+  if (viewParam === 'projector') { projectorView(); return; }
   const key = 'famat-mat-timer-v2';
   const oldKey = 'famat-mat-timer-v1';
   const maxRooms = 6;
-  const stateRelays = 'state-2027-math-relays';
   const relayMinutes = [2, 4, 6];
+  // State Relays slots are "Practice, Round 1..9"; in the 2-minute-round version the clock's own units are
+  // rounds, so the slots are called "Relay 1..9" there to keep the two apart.
+  const slotWord = id => id === stateRelayRounds ? 'Relay' : 'Round';
   // T2 (Astra B07, Carbon 2): rounds run on a steady clock. Changing the computer's date or a network time
   // sync must not add or remove working time. Date.now() is only sampled to notice a sleeping device.
   const perf = typeof performance === 'object' && typeof performance.now === 'function' ? performance : null;
@@ -31,12 +40,25 @@
   const legacyMarks = [900, 300, 60, 15];
   // Profiles (Derek, Dec 19): Recommended, Legacy (original MAO Timers), My defaults.
   const PROFILES = {
-    recommended: { voice: true, cueStyle: 'short', leadIn: 3, sound: 'chime', colorblind: false, theme: 'scoreboard' },
-    legacy: { voice: true, cueStyle: 'short', leadIn: 3, sound: 'beep', colorblind: false, theme: 'classic' }
+    recommended: { voice: true, cueStyle: 'short', leadIn: 3, sound: 'chime', colorblind: false, theme: 'scoreboard', tiebreak: tiebreakDefault },
+    legacy: { voice: true, cueStyle: 'short', leadIn: 3, sound: 'beep', colorblind: false, theme: 'classic', tiebreak: tiebreakDefault }
   };
-  const profileKeys = ['voice', 'voiceURI', 'cueStyle', 'leadIn', 'sound', 'colorblind', 'theme', 'contrast', 'volume', 'wake'];
+  const profileKeys = ['voice', 'voiceURI', 'cueStyle', 'leadIn', 'sound', 'colorblind', 'theme', 'contrast', 'volume', 'wake', 'tiebreak'];
   let myDefaults = null;
   try { myDefaults = JSON.parse(localStorage.getItem(mineKey)); } catch { /* Storage is optional. */ }
+  // t56703 (review S1): choices saved by earlier builds still hold the old State Speed (no warnings) and State
+  // Mental (1:15) defaults. Saves from before this build (no cuesV 3) drop those two entries, so the rooms get
+  // Derek's new 1 min + 15 s warnings. A save made by this build is kept as the proctor set it.
+  const cuesVersion = 3;
+  function migrateCues(cues, version) {
+    if (!cues || typeof cues !== 'object') return cues;
+    const out = { ...cues };
+    const mental = out['state-2027-mental-math'];
+    if (mental && (version !== cuesVersion || (Array.isArray(mental.marks) && mental.marks.includes(75)))) delete out['state-2027-mental-math'];
+    if (out['state-2027-speed-math'] && version !== cuesVersion) delete out['state-2027-speed-math'];
+    return out;
+  }
+  if (myDefaults && typeof myDefaults === 'object') myDefaults.cues = migrateCues(myDefaults.cues, myDefaults.cuesV);
   let nextRoomId = 1;
   const saneCustom = value => {
     try { makePreset('custom', value); return { total: value.total, marks: [...value.marks] }; }
@@ -50,7 +72,7 @@
     // T2 (Astra B18, review m3): Legacy = the original MAO Timers' four warnings (15 min, 5 min, 1 min, 15 s),
     // each one wherever it fits the round. State 2027 presets are not in the original and keep their own.
     if (profile === 'legacy' && !id.startsWith('state-')) {
-      const segment = makePreset(id, custom, cues).segment;
+      const segment = makePreset(id, cfgFor(custom, id), cues).segment;
       cues.marks = legacyMarks.filter(m => m < segment);
     }
     return cues;
@@ -81,6 +103,9 @@
       sound: ['chime', 'bell', 'beep', 'none'].includes(src.sound) ? src.sound : 'chime',
       leadIn: saved ? ([0, 3, 5].includes(saved.leadIn) ? saved.leadIn : 3) : 3,
       wake: src.wake !== false, muted: src.muted === true,
+      tiebreak: tiebreakSeconds(src.tiebreak),
+      activeRoom: Number.isInteger(src.activeRoom) ? src.activeRoom : 0,
+      cuesV: saved?.cuesV,
       rooms: Array.isArray(src.rooms) ? src.rooms.slice(0, maxRooms) : [{ id: 'team' }]
     };
   }
@@ -103,7 +128,19 @@
   let bannerTimer = null;
   let lastVisual = null;
   const cueLog = [];
+  // t56703: cues that happened while this page was hidden, shown to the proctor on return.
+  let awayLog = [];
+  let awayNote = null;
+  let resumeNote = null;
+  let popup = null;
+  let popupHeard = 0;
+  let popKey = '';
+  let cueSeq = 0;
+  let cueHold = 0;
   const audio = new RoomAudio(renderAudio);
+  // The tiebreaker's length lives in settings (and My defaults); a running tiebreaker keeps its own length.
+  const cfgFor = (custom, id, keepTotal) => id === 'tiebreaker' ? { ...custom, tiebreak: keepTotal ?? settings.tiebreak } : custom;
+  const keepFor = timer => timer.preset.id === 'tiebreaker' ? timer.preset.total : undefined;
 
   const cleanName = (value, fallback) => {
     const text = String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 40);
@@ -126,7 +163,7 @@
     const name = cleanName(saved?.name, freeRoomName());
     const cuesBy = {};
     if (saved?.cues && typeof saved.cues === 'object') {
-      for (const [preset, cues] of Object.entries(saved.cues)) {
+      for (const [preset, cues] of Object.entries(migrateCues(saved.cues, settings.cuesV))) {
         if (Object.hasOwn(titles, preset)) cuesBy[preset] = normalizeCues(cues, preset, custom);
       }
     }
@@ -170,14 +207,39 @@
     $('rooms').append(tile);
     const cues = cuesBy[id] || cuesForNewRoom(id, custom);
     cuesBy[id] = cues;
-    models.set(number, { timer: new Timer(makePreset(id, custom, cues)), custom, cuesBy, name, tile, label, remove,
-      button, digits, line, audioScope, description });
+    const run = saved?.run;
+    const keep = id === 'tiebreaker' && run && Number.isInteger(run.total) ? tiebreakSeconds(run.total) : undefined;
+    const timer = new Timer(makePreset(id, cfgFor(custom, id, keep), cues));
+    // t56703: resume after reload. The saved run goes back exactly as it was (clock anchored to wall time,
+    // cues already fired stay fired).
+    let resumed = false;
+    try { resumed = Boolean(run) && restoreRun(timer, run, now(), Date.now()) && (timer.state !== 'ready' || timer.question > 1); }
+    catch { timer.reset(); }
+    models.set(number, { timer, custom, cuesBy, name, tile, label, remove,
+      button, digits, line, audioScope, description, resumed });
     return number;
   }
 
+  const resumedAt = now();
   for (const saved of settings.rooms) addRoom(saved);
   if (!models.size) addRoom();
-  active = models.keys().next().value;
+  settings.cuesV = cuesVersion; // every room's choices are now in this build's form
+  active = Array.from(models.keys())[settings.activeRoom] ?? models.keys().next().value;
+  {
+    const back = Array.from(models.values()).filter(entry => entry.resumed);
+    if (back.length) {
+      const what = entry => {
+        const t = entry.timer;
+        const s = t.snapshot(resumedAt);
+        const q = t.preset.questions ? ' (question ' + t.question + ' of ' + t.preset.questions + ')' : '';
+        const over = t.state === 'running' && t.deadline <= resumedAt;
+        const state = over ? 'past its end (it ended while the page was closed)' : s.preparing && t.state !== 'paused' ? 'in its Ready countdown' : ({ running: 'running', paused: 'paused',
+          stopped: 'ended early', finished: 'at Time', ready: 'ready' })[t.state];
+        return entry.name + ' ' + state + q;
+      };
+      resumeNote = 'Resumed after reload: ' + back.map(what).join('; ') + '. Clocks kept counting from where they were; no cue was repeated.';
+    }
+  }
   // Every round type, grouped so the list is easy to scan.
   for (const [groupLabel, ids] of groups) {
     const group = document.createElement('optgroup');
@@ -187,9 +249,16 @@
   }
 
   function saveSettings() {
-    const rooms = Array.from(models.values(), ({ timer, custom, name, cuesBy }) => ({ id: timer.preset.id, custom, name, cues: cuesBy }));
+    // An import has already written the new settings and the page is reloading: write nothing over them.
+    if (leaving) return storageOk;
+    const time = now();
+    const wall = Date.now();
+    // t56703: each room's run (round, running/paused, clock anchored to wall time, cues already fired).
+    const rooms = Array.from(models.values(), ({ timer, custom, name, cuesBy }) => ({ id: timer.preset.id, custom, name, cues: cuesBy,
+      run: saveRun(timer, time, wall) }));
+    const activeRoom = Array.from(models.keys()).indexOf(active);
     // T2 (Astra B20): remember whether saving worked, so the screen never says "Saved" when it was not.
-    try { localStorage.setItem(key, JSON.stringify({ ...settings, rooms })); storageOk = true; }
+    try { localStorage.setItem(key, JSON.stringify({ ...settings, cuesV: cuesVersion, activeRoom, rooms })); storageOk = true; }
     catch { storageOk = false; /* Continue without storage: settings last for this session only. */ }
     return storageOk;
   }
@@ -295,6 +364,10 @@
     $('cue-short').checked = settings.cueStyle !== 'full';
     $('cue-full').checked = settings.cueStyle === 'full';
     $('sound-style').value = settings.sound;
+    if (document.activeElement?.id !== 'tiebreak-min' && document.activeElement?.id !== 'tiebreak-sec') {
+      $('tiebreak-min').value = String(Math.floor(settings.tiebreak / 60));
+      $('tiebreak-sec').value = String(settings.tiebreak % 60);
+    }
     if (audio.voice && !settings.voice) cancelSound();
     audio.volume = settings.volume / 100;
     audio.muted = settings.muted;
@@ -312,19 +385,20 @@
     el.classList.add('flash');
   }
 
-  // ---------- Cues: the screen first, then (maybe) the speaker ----------
-  // Derek's rule: a sound never plays without its on-screen cue. showVisual() puts every cue on screen.
-  // playShown() is the only route to the speaker, and (T2, Astra B01) it checks that a person can really see
-  // the cue at that moment: the page is showing, and the cue strip is inside the window and not covered.
+  // ---------- Cues: the screen and the speaker ----------
+  // Derek's rule (clarified Dec 19, 5:10 PM): "you shouldnt be able to select sound only and visual alerts
+  // should automatically occur". So every cue is shown automatically, and its sound ALWAYS plays (unless the
+  // proctor chose Visual only for it): also when the tab is hidden, the page is scrolled, or a dialog is open.
   // If the strip on the stage is scrolled away or behind a dialog, the same cue is shown in a strip fixed to
-  // the top of the window. If neither can be seen (hidden tab), there is no sound.
+  // the top of the window. While the page is hidden, the tab title shows the cue, and on return the proctor
+  // is shown what happened while away. There is no sound-only option anywhere.
   const toast = document.createElement('div');
   toast.id = 'cue-toast';
   toast.className = 'cue-toast';
   toast.setAttribute('aria-hidden', 'true');
   let toastTimer = null;
   const tileTimers = new Map();
-  const soundBlocks = [];
+  const baseTitle = document.title;
 
   function onScreen(el) {
     if (!el || !el.isConnected || document.visibilityState !== 'visible') return false;
@@ -335,13 +409,6 @@
     if (style.visibility !== 'visible' || style.display === 'none') return false;
     const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
     return Boolean(hit && (hit === el || el.contains(hit)));
-  }
-
-  function cueVisible(event) {
-    if (lastVisual !== event) return false;
-    const banner = $('cue-banner');
-    return (banner.classList.contains('show') && onScreen(banner)) ||
-      (toast.classList.contains('show') && onScreen(toast));
   }
 
   // T2 (Astra B06): a cue strip belongs to one room and one run. Switching room, Next, Redo, Reset, a new
@@ -358,6 +425,13 @@
     const entry = models.get(number);
     cueLog.push({ room: number, label: event.label, kind: event.kind, audio: event.audio !== false, shownAt: now() });
     if (cueLog.length > 300) cueLog.shift();
+    if (document.visibilityState !== 'visible' && entry && event.kind !== 'test' && event.kind !== 'preview') {
+      // Hidden page: the tab title carries the cue, and the cue is listed for the proctor's return.
+      awayLog.push({ room: entry.name, label: event.label, selected: number === active, sounded: false });
+      if (awayLog.length > 50) awayLog.shift();
+      document.title = '⏰ ' + event.label + ' · ' + entry.name;
+    }
+    if (number === active) { cueSeq++; cueHold = event.kind === 'finish' ? 6000 : 2600; }
     if (entry) {
       restartClass(entry.tile, 'cue-flash');
       // T2 (Astra B22): the tile highlight always ends, also when animations are switched off.
@@ -391,23 +465,22 @@
 
   const spoken = event => ({ ...event, speech: settings.cueStyle === 'full' ? event.full || event.label : event.say || event.label });
 
-  // The only route to the speaker. Returns -1 (and makes no sound) when the cue cannot be seen.
+  // The only route to the speaker. The cue is always shown first (automatic visual alert), then it sounds:
+  // hidden tab, scrolled page or open dialog make no difference (t56703, Derek's clarified rule).
   function playShown(event, options) {
     if (lastVisual !== event) showVisual(event);
-    if (!cueVisible(event)) {
-      soundBlocks.push({ label: event.label, at: now(), why: document.visibilityState !== 'visible' ? 'page hidden' : 'cue not in view' });
-      if (soundBlocks.length > 100) soundBlocks.shift();
-      return -1;
-    }
-    return audio.play(spoken(event), options);
+    const delay = audio.play(spoken(event), options);
+    const away = awayLog[awayLog.length - 1];
+    if (document.visibilityState !== 'visible' && away && away.label === event.label) away.sounded = true;
+    return delay;
   }
 
   // T2 (Astra B08): how late a cue may still be spoken. A countdown word belongs to its own second. A warning
   // or "Begin" is wrong once it is 1.5 s old. "Time" is still worth hearing a little late, never minutes later.
   const maxLate = event => event.kind === 'countdown' ? 900 : event.kind === 'finish' ? 10000 : 1500;
 
-  function noteMissed(event, late) {
-    missed = { label: event.label, late: Boolean(late), count: (missed?.count || 0) + 1 };
+  function noteMissed(event) {
+    missed = { label: event.label, count: (missed?.count || 0) + 1 };
   }
 
   function announce(event) {
@@ -420,7 +493,7 @@
     const play = () => {
       if (pendingCue === generation) pendingCue = null;
       if (now() - scheduled > maxLate(event) || generation !== audioDelivery || selected !== active || !audio.ready) return;
-      try { if (playShown(event) === -1) noteMissed(event, false); }
+      try { playShown(event); }
       catch { audio.error = 'Audio interrupted. Visual cues are still active.'; renderAudio(); }
     };
     if (audio.ready) play();
@@ -444,7 +517,7 @@
       full: same.map(e => e.full).join(' '), audio: same.every(e => e.audio !== false)
     } : latest;
     if (time - event.scheduled <= maxLate(event)) announce(event);
-    else noteMissed(event, true);
+    else { showVisual(event); noteMissed(event); }
   }
 
   function checkClock() {
@@ -475,6 +548,64 @@
     render(time);
     syncWake();
     armPrecise(time);
+    saveRunsIfChanged();
+    sendPopout();
+  }
+
+  // t56703: resume after reload. Every change of a room's run (start, pause, resume, a cue fired, next
+  // question...) is written to this browser's storage at once, so a reload or crash loses nothing.
+  let runSig = '';
+  function saveRunsIfChanged() {
+    const sig = Array.from(models.values(), ({ timer: t }) => [t.preset.id, t.preset.total, t.state, t.question, t.cursor,
+      t.phase, Math.round(t.deadline || 0), Math.round(t.held)].join(',')).join('|') + '|' + active;
+    if (sig === runSig) return;
+    runSig = sig;
+    saveSettings();
+  }
+
+  // t56703: browsers slow a hidden tab's timers (Chrome: to once a minute after five minutes). A small
+  // worker keeps the beat going every 250 ms while the page is hidden, so cues still sound on time.
+  let hiddenWorker = null;
+  function syncHiddenBeat() {
+    const hidden = document.visibilityState !== 'visible';
+    if (hidden && !hiddenWorker && typeof Worker === 'function' && typeof Blob === 'function') {
+      try {
+        const url = URL.createObjectURL(new Blob(['setInterval(function () { postMessage(0); }, 250);'], { type: 'text/javascript' }));
+        hiddenWorker = new Worker(url);
+        hiddenWorker.onmessage = () => { if (document.visibilityState !== 'visible') beat(); };
+        hiddenWorker.onerror = () => { try { hiddenWorker?.terminate(); } catch { /* Gone. */ } hiddenWorker = null; };
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+      } catch { hiddenWorker = null; /* The normal beat still runs, as fast as the browser allows. */ }
+    } else if (!hidden && hiddenWorker) {
+      hiddenWorker.terminate();
+      hiddenWorker = null;
+    }
+  }
+
+  function onVisibility() {
+    syncHiddenBeat();
+    if (document.visibilityState === 'visible') {
+      document.title = baseTitle;
+      if (awayLog.length) {
+        const items = awayLog.slice(-8).map(a => a.room + ': ' + a.label + (a.sounded ? ' (sounded)' : a.selected ? '' : ' (shown on its tile)'));
+        awayNote = 'While this page was hidden: ' + items.join('; ') + (awayLog.length > 8 ? ' (and ' + (awayLog.length - 8) + ' earlier)' : '') + '.';
+        awayLog = [];
+        // Show the latest cue of this room again, so the proctor sees what was missed.
+        const last = room().timer.last;
+        if (last && live(room().timer)) showAgain(last);
+      }
+    } else saveSettings();
+    beat();
+  }
+
+  function showAgain(last) {
+    const banner = $('cue-banner');
+    banner.textContent = last.label;
+    banner.dataset.visualOnly = String(last.audio === false);
+    restartClass(banner, 'show');
+    clearTimeout(bannerTimer);
+    bannerTimer = setTimeout(() => banner.classList.remove('show'), 4000);
+    cueSeq++; cueHold = 4000;
   }
 
   // T2 (Astra B02): the regular beat runs every 100 ms, which could make "Time" or a warning up to 0.1 s late.
@@ -492,8 +623,11 @@
   }
 
   function describe(p) {
-    if (p.id === stateRelays) return 'Practice + ' + (p.questions - 1) + ' counted rounds \u00b7 ' +
+    if (p.id === stateRelayRounds) return 'Practice + ' + (p.questions - 1) + ' counted relays \u00b7 ' +
+      useDuration(p.total) + ' each, as ' + p.count + ' rounds of ' + useDuration(p.segment);
+    if (isRelays(p.id)) return 'Practice + ' + (p.questions - 1) + ' counted rounds \u00b7 ' +
       useDuration(p.total) + ' per slot';
+    if (p.id === 'tiebreaker') return 'Tiebreaker \u00b7 ' + useDuration(p.total) + ' \u00b7 one clock';
     if (p.questions) return p.questions + ' questions \u00b7 ' + useDuration(p.total) + ' per question';
     if (p.id === 'hustle') return p.count + ' rounds \u00b7 ' + useDuration(p.segment) + ' each \u00b7 no break';
     if (p.id === 'continuous') return 'Practice mode \u00b7 ' + p.count + ' one-minute intervals';
@@ -527,11 +661,12 @@
 
   function renderFinalQuestionLabels(s, relays) {
     const endedEarly = s.state === 'stopped';
+    const word = slotWord(room().timer.preset.id).toLowerCase();
     if (document.body.classList.contains('projecting')) {
       setText($('status'), endedEarly ? 'Ended early' : 'Finished');
-      setText($('start'), relays ? 'No more rounds' : 'All questions complete');
+      setText($('start'), relays ? 'No more ' + word + 's' : 'All questions complete');
     } else {
-      const unit = relays ? 'round' : 'question';
+      const unit = relays ? word : 'question';
       const label = endedEarly ? 'Final ' + unit + ' ended early' : 'Time for the final ' + unit;
       setText($('status'), label);
       setText($('start'), label);
@@ -549,12 +684,12 @@
       (s.state === 'paused' ? ' \u00b7 Paused \u2014 not accepting submissions' : '');
   }
 
-  function relaySlotName(slot) {
-    return slot === 1 ? 'Practice' : 'Round ' + (slot - 1);
+  function relaySlotName(slot, id = room().timer.preset.id) {
+    return slot === 1 ? 'Practice' : slotWord(id) + ' ' + (slot - 1);
   }
 
   function relaySlotLabel(p, s) {
-    if (s.question === 1) return 'Practice round \u00b7 Not counted';
+    if (s.question === 1) return 'Practice ' + slotWord(p.id).toLowerCase() + ' \u00b7 Not counted';
     return relaySlotName(s.question) + ' / ' + (p.questions - 1) +
       (s.question === p.questions ? ' \u00b7 Final round' : '');
   }
@@ -589,7 +724,7 @@
     paused: 'Paused', stopped: 'Ended early', finished: 'Finished'
   };
 
-  const tagWords = { m900: '15 MIN', m600: '10 MIN', m300: '5 MIN', m180: '3 MIN', m120: '2 MIN', m75: '1:15',
+  const tagWords = { m900: '15 MIN', m600: '10 MIN', m300: '5 MIN', m180: '3 MIN', m120: '2 MIN',
     m60: 'FINAL MINUTE', m30: '30 SEC', m15: '15 SEC', countdown: 'FINAL SECONDS', halfway: 'HALFWAY' };
   const stageIcons = { early: '\u25d4', notice: '\u25d1', attention: '\u25d5', urgent: '\u25cf' };
   function stateTag(s) {
@@ -647,7 +782,8 @@
   function recipe(p) {
     const each = useDuration(p.segment);
     const units = p.unit ? p.unit.toLowerCase() + 's' : '';
-    if (p.id === stateRelays) return 'Practice + ' + (p.questions - 1) + ' counted rounds, ' + useDuration(p.total) + ' each';
+    if (p.id === stateRelayRounds) return 'Practice + ' + (p.questions - 1) + ' counted relays, ' + useDuration(p.total) + ' each \u00b7 the clock shows ' + p.count + ' rounds of ' + each;
+    if (isRelays(p.id)) return 'Practice + ' + (p.questions - 1) + ' counted rounds, ' + useDuration(p.total) + ' each';
     if (p.questions && p.count > 1) return p.questions + ' questions, ' + useDuration(p.total) + ' each \u00b7 the clock shows ' + p.count + ' ' + units + ' of ' + each;
     if (p.questions) return p.questions + ' questions, ' + useDuration(p.total) + ' each';
     if (p.id === 'continuous') return 'Practice \u00b7 repeating ' + units + ' of ' + each;
@@ -657,11 +793,15 @@
 
   function renderProctorNote() {
     const lines = [];
+    if (resumeNote) lines.push(resumeNote);
+    if (awayNote) lines.push(awayNote);
     if (clockNotice) lines.push(clockNotice);
-    if (missed) lines.push((missed.late
-      ? 'Not announced, because this page was not running on time (hidden tab or sleeping device): '
-      : 'Shown without sound, because the on-screen cue could not be seen (page hidden or covered): ') + missed.label +
-      (missed.count > 1 ? ' (and ' + (missed.count - 1) + ' before it)' : '') + '.');
+    if (missed) lines.push('Not announced, because this page was not running on time (closed, reloading or a sleeping device): ' +
+      missed.label + (missed.count > 1 ? ' (and ' + (missed.count - 1) + ' before it)' : '') + '.');
+    // Browsers allow sound only after a tap on the page (after a reload too). Say so while a clock is live.
+    if (!audio.ready && !settings.muted && settings.volume && Array.from(models.values()).some(({ timer }) => live(timer))) {
+      lines.push('Sound is not on yet: tap anywhere on this page to turn it on (browser rule).');
+    }
     if (shouldHold() && wakeAvailable() && ['denied', 'released'].includes(wakeAttempt?.state)) {
       lines.push('The screen may go to sleep: the browser did not keep it awake. Tap anywhere to try again.');
     }
@@ -671,7 +811,7 @@
     if (box.hidden !== !text) box.hidden = !text;
     setText($('proctor-note-text'), text);
   }
-  $('proctor-note-dismiss').addEventListener('click', () => { clockNotice = null; missed = null; render(); });
+  $('proctor-note-dismiss').addEventListener('click', () => { clockNotice = null; missed = null; resumeNote = null; awayNote = null; render(); });
 
   // ---------- Notifications (per room, per round type) ----------
   function cueEnabled(p, row) {
@@ -688,7 +828,7 @@
     const focusSelect = focused?.tagName === 'SELECT';
     const clean = normalizeCues(cues, p.id, entry.custom);
     entry.cuesBy[p.id] = clean;
-    entry.timer.setPreset(makePreset(p.id, entry.custom, clean));
+    entry.timer.setPreset(makePreset(p.id, cfgFor(entry.custom, p.id, keepFor(entry.timer)), clean));
     queueKey = '';
     saveSettings();
     render();
@@ -785,7 +925,8 @@
     const { timer } = entry;
     const p = timer.preset;
     const s = timer.snapshot(time);
-    const relays = p.id === stateRelays;
+    const relays = isRelays(p.id);
+    const word = slotWord(p.id).toLowerCase();
     const slot = relays ? relaySlotLabel(p, s) : '';
     const done = s.state === 'finished' || s.state === 'stopped';
     const finalQuestion = isFinalQuestion(p, s);
@@ -834,8 +975,8 @@
       ready: relays ? 'Start ' + relaySlotName(s.question).toLowerCase() :
         p.questions ? 'Start question ' + s.question : 'Start timer',
       preparing: 'Pause countdown', running: 'Pause', paused: 'Resume',
-      stopped: relays ? 'Next round' : 'Next question',
-      finished: relays ? 'Next round' : p.questions ? 'Next question' : 'Run again'
+      stopped: relays ? 'Next ' + word : 'Next question',
+      finished: relays ? 'Next ' + word : p.questions ? 'Next question' : 'Run again'
     };
     // Capture ownership before disabling Start on a final-question transition.
     // This is separate from Projector layout changes and Cancel countdown.
@@ -857,7 +998,7 @@
     renderedStop = stop.hidden ? null :
       { number: active, timer, preset: p, question: s.question, context: endContext, cancel };
     setText(stop, cancel ? 'Cancel countdown' :
-      relays ? 'End ' + (s.question === 1 ? 'practice' : 'round') : 'End question');
+      relays ? 'End ' + (s.question === 1 ? 'practice' : word) : 'End question');
     $('redo').hidden = !p.questions || !(done || (s.state === 'ready' && s.question > 1));
     setText($('redo'), relays
       ? 'Redo ' + relaySlotName(s.state === 'ready' && s.question > 1 ? s.question - 1 : s.question).toLowerCase()
@@ -869,6 +1010,12 @@
     $('custom-open').hidden = p.id !== 'custom';
     $('custom-open').disabled = live(s);
     $('add-room').disabled = models.size >= maxRooms;
+    $('tiebreak').disabled = live(s);
+    setText($('tiebreak'), 'Tiebreaker (' + useDuration(settings.tiebreak) + ')');
+    $('tiebreak').title = live(s) ? 'Pause and reset this room to run a tiebreaker.' : 'Start a ' + useDuration(settings.tiebreak) + ' tiebreaker in this room: Ready, 3-2-1, Begin.';
+    const popOpen = Boolean(popup && !popup.closed);
+    setText($('popout'), popOpen ? 'Projector window (open)' : 'Projector window');
+    $('popout').setAttribute('aria-pressed', String(popOpen));
     setText($('summary'), describe(p));
     setText($('queue-label'), 'Clock reading at each cue');
     const nextKey = active + '|' + p.id + '|' + p.total + '|' + s.upcoming.map(event => event.at + event.label + event.audio).join('|');
@@ -988,7 +1135,58 @@
     }
   });
 
+  // The tiebreaker always has its Ready / 3-2-1 / Begin, even when the Ready countdown is switched off.
+  const leadFor = timer => timer.preset.id === 'tiebreaker' ? (settings.leadIn || 3) : settings.leadIn;
+
+  // t56703 TIEBREAKER: one click sets this room to the tiebreaker (its saved length) and starts it.
+  function runTiebreaker(confirmed = false) {
+    const entry = room();
+    if (live(entry.timer)) return;
+    const p = entry.timer.preset;
+    // (review M3) A room part-way through a set of questions would lose its place: ask first.
+    if (!confirmed && p.id !== 'tiebreaker' && p.questions && (entry.timer.question > 1 || entry.timer.state !== 'ready')) {
+      showConfirm('Run a tiebreaker in ' + entry.name + '?', 'This room is on question ' + entry.timer.question + ' of ' + p.questions +
+        '. The tiebreaker replaces this round; you will need to set the round type again afterwards.', 'Run tiebreaker', () => runTiebreaker(true));
+      return;
+    }
+    if (p.id !== 'tiebreaker' || p.total !== settings.tiebreak) setPreset('tiebreaker');
+    else if (entry.timer.state !== 'ready') { cancelSound(); hideCue(); entry.timer.reset(); }
+    startAction();
+  }
+  $('tiebreak').addEventListener('click', () => runTiebreaker());
+
+  function setTiebreak(seconds) {
+    settings.tiebreak = tiebreakSeconds(seconds);
+    refreshTiebreakRooms();
+    notifyKey = queueKey = rulerKey = '';
+    applySettings();
+    saveSettings();
+    render();
+  }
+  // Idle tiebreaker rooms take a new length at once; a live one keeps its length until it is reset.
+  function refreshTiebreakRooms() {
+    for (const entry of models.values()) {
+      const p = entry.timer.preset;
+      if (p.id === 'tiebreaker' && p.total !== settings.tiebreak && !live(entry.timer)) {
+        entry.timer = new Timer(makePreset('tiebreaker', cfgFor(entry.custom, 'tiebreaker'), entry.cuesBy.tiebreaker || cuesForNewRoom('tiebreaker', entry.custom)));
+      }
+    }
+  }
+  for (const id of ['tiebreak-min', 'tiebreak-sec']) {
+    $(id).addEventListener('change', () => {
+      const m = Number($('tiebreak-min').value);
+      const s = Number($('tiebreak-sec').value);
+      const total = Math.round((Number.isFinite(m) ? m : 0) * 60 + (Number.isFinite(s) ? s : 0));
+      setText($('tiebreak-status'), tiebreakSeconds(total) === total ? 'Tiebreaker: ' + useDuration(total) + ', with Ready, 3-2-1, Begin, a 15-second warning and Time.' :
+        'Choose from 0:10 to 60:00. Kept ' + useDuration(settings.tiebreak) + '.');
+      setTiebreak(tiebreakSeconds(total) === total ? total : settings.tiebreak);
+    });
+  }
+
   function startAction() {
+    // (review M4) An idle tiebreaker room always starts with the current tiebreaker length.
+    if (room().timer.preset.id === 'tiebreaker' && !live(room().timer) && room().timer.preset.total !== settings.tiebreak &&
+      ['ready', 'finished'].includes(room().timer.state)) setPreset('tiebreaker');
     const { timer } = room();
     const time = now();
     if (timer.state === 'ready' && timer.preset.questions) endContext++;
@@ -996,7 +1194,9 @@
     if (timer.state === 'ready') {
       missed = null;
       clockNotice = null;
-      dispatch(timer.start(time, settings.leadIn), time);
+      resumeNote = null;
+      awayNote = null;
+      dispatch(timer.start(time, leadFor(timer)), time);
     } else if (busy(timer)) {
       const due = timer.pause(time);
       // The core may settle natural expiry instead of taking a Pause.
@@ -1007,7 +1207,7 @@
     else if (timer.preset.questions) { timer.next(); hideCue(); }
     else {
       timer.reset();
-      dispatch(timer.start(time, settings.leadIn), time);
+      dispatch(timer.start(time, leadFor(timer)), time);
     }
     // Land "Begin" on the clock start, not on the next 100 ms beat.
     if (timer.state === 'preparing') setTimeout(beat, Math.max(0, timer.deadline - now()));
@@ -1238,7 +1438,7 @@
     }
     if (!questionInProgress(timer)) return;
 
-    const relays = preset.id === stateRelays;
+    const relays = isRelays(preset.id);
     const endLabel = relays ? 'End ' + relaySlotName(question).toLowerCase() : 'End question';
     showConfirm(endLabel + (relays ? '?' : ' ' + question + '?'),
       room().name + '. A running clock keeps counting while this dialog is open.',
@@ -1316,7 +1516,7 @@
     // Each round type remembers this room's own notification choices.
     const cues = entry.cuesBy[id] || cuesForNewRoom(id, entry.custom);
     entry.cuesBy[id] = cues;
-    entry.timer = new Timer(makePreset(id, entry.custom, cues));
+    entry.timer = new Timer(makePreset(id, cfgFor(entry.custom, id), cues));
     render();
     saveSettings();
   }
@@ -1379,8 +1579,8 @@
       if (now() - requested > 1500 || !audio.ready) return setStatus('No sample played. Try Test sound again.');
       try {
         sampleOwnsAudio = true;
-        const played = playShown({ tone: 'test', label: 'Sound test', full: 'Sound test.', kind: 'test' });
-        setStatus(played === -1 ? 'No sample played. Its on-screen cue is not in view.' : 'Sample requested. Confirm you heard it.');
+        playShown({ tone: 'test', label: 'Sound test', full: 'Sound test.', kind: 'test' });
+        setStatus('Sample requested. Confirm you heard it.');
       } catch {
         retireSoundTest();
         currentTest = test;
@@ -1432,8 +1632,8 @@
       if (timerCueHasChannel()) return setText(status, 'A timer cue is playing. Try again.');
       try {
         sampleOwnsAudio = true;
-        const played = playShown(event, options);
-        setText(status, played === -1 ? 'Not played: its on-screen cue is not in view.' : 'Playing ' + what + '.');
+        playShown(event, options);
+        setText(status, 'Playing ' + what + '.');
       } catch { setText(status, 'Could not play the preview.'); }
     };
     if (audio.ready) go();
@@ -1494,6 +1694,7 @@
     const source = name === 'mine' ? myDefaults?.settings : PROFILES[name];
     if (!source) return;
     for (const k of profileKeys) if (Object.hasOwn(source, k)) settings[k] = source[k];
+    settings.tiebreak = tiebreakSeconds(settings.tiebreak);
     if (name !== 'mine') { settings.voiceURI = ''; settings.contrast = false; }
     const previous = settings.profile;
     settings.profile = name;
@@ -1509,9 +1710,10 @@
         JSON.stringify(normalizeCues(cuesForNewRoom(p.id, entry.custom, previous), p.id, entry.custom));
       if (live(entry.timer) || !untouched) { kept++; continue; }
       entry.cuesBy[p.id] = cuesForNewRoom(p.id, entry.custom, name);
-      entry.timer.setPreset(makePreset(p.id, entry.custom, entry.cuesBy[p.id]));
+      entry.timer.setPreset(makePreset(p.id, cfgFor(entry.custom, p.id, keepFor(entry.timer)), entry.cuesBy[p.id]));
       followed++;
     }
+    refreshTiebreakRooms();
     notifyKey = queueKey = rulerKey = '';
     applySettings();
     saveSettings();
@@ -1527,7 +1729,7 @@
   $('save-mine').addEventListener('click', () => {
     const snapshot = {};
     for (const k of profileKeys) snapshot[k] = settings[k];
-    myDefaults = { saved: new Date().toISOString(), settings: snapshot, cues: { ...room().cuesBy } };
+    myDefaults = { saved: new Date().toISOString(), settings: snapshot, cues: { ...room().cuesBy }, cuesV: cuesVersion };
     let stored = true;
     try { localStorage.setItem(mineKey, JSON.stringify(myDefaults)); } catch { stored = false; }
     settings.profile = 'mine';
@@ -1565,7 +1767,7 @@
     if (data.version !== undefined && data.version !== 2) return 'That settings file is from a different version of the timer.';
     const rooms = data.settings.rooms;
     if (rooms !== undefined && (!Array.isArray(rooms) || rooms.length > maxRooms ||
-      !rooms.every(r => r && typeof r === 'object' && Object.hasOwn(titles, r.id)))) return 'That settings file has rooms this timer cannot use.';
+      !rooms.every(r => r && typeof r === 'object' && (Object.hasOwn(titles, r.id) || r.id === 'state-2027-community-service-qa')))) return 'That settings file has rooms this timer cannot use.';
     if (data.myDefaults != null && typeof data.myDefaults !== 'object') return 'That settings file is damaged.';
     return '';
   }
@@ -1721,7 +1923,7 @@
       // Only refresh the terminal copy when switching layouts, not the clock or focus.
       const { timer } = room();
       const s = timer.snapshot(now());
-      if (isFinalQuestion(timer.preset, s)) renderFinalQuestionLabels(s, timer.preset.id === stateRelays);
+      if (isFinalQuestion(timer.preset, s)) renderFinalQuestionLabels(s, isRelays(timer.preset.id));
     }
     const op = projectionOperation;
     const closing = projectorFullscreen && op?.kind === 'exit';
@@ -1823,12 +2025,14 @@
     else if (k === 'm') toggleMute();
   });
 
-  // T2 (Carbon 7): a reload or closed tab would wipe a live round, so the browser asks first.
+  // T2 (Carbon 7) / t56703: rooms now come back after a reload, so the browser only asks before closing when
+  // this browser is not storing anything (then a reload really would wipe a live round).
   window.addEventListener('beforeunload', event => {
-    if (leaving || !Array.from(models.values()).some(({ timer }) => live(timer))) return;
+    if (leaving || storageOk || !Array.from(models.values()).some(({ timer }) => live(timer))) return;
     event.preventDefault();
     event.returnValue = '';
   });
+  window.addEventListener('pagehide', () => { saveSettings(); });
   // T2 (Carbon 4): iPad can suspend audio while the page is away. Ask for it back on return.
   document.addEventListener('visibilitychange', () => {
     try {
@@ -1837,7 +2041,7 @@
       }
     } catch { /* Audio stays off until the next tap. */ }
   });
-  document.addEventListener('visibilitychange', beat);
+  document.addEventListener('visibilitychange', onVisibility);
   window.addEventListener('pageshow', beat);
   window.addEventListener('beforeinstallprompt', event => {
     event.preventDefault();
@@ -1862,17 +2066,156 @@
     setText($('offline-status'), 'This single file works offline. Keep it on the device and double-click to open.');
   }
 
+  // ---------- t56703 POP-OUT PROJECTOR WINDOW (control side) ----------
+  // The control window sends what the stage shows (clock, state, cue strip, look) to the projector window
+  // whenever it changes. The projector window has no clock of its own, so closing it never stops a round.
+  let channel = null;
+  try { channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(channelName) : null; } catch { channel = null; }
+
+  function popSnapshot() {
+    const root = document.documentElement.dataset;
+    const banner = $('cue-banner');
+    return {
+      theme: root.theme, design: root.design, contrast: root.contrast, colorblind: root.colorblind,
+      room: $('room-name').textContent, mode: $('mode-name').textContent,
+      counter: $('counter').hidden ? '' : $('counter').textContent,
+      digits: $('digits').textContent, long: $('digits').classList.contains('long'), lead: $('digits').classList.contains('lead'),
+      label: $('clock-label').textContent, stage: $('stage').dataset.stage, state: $('stage').dataset.state,
+      tag: $('state-tag').dataset.tag, tagText: $('state-tag-text').textContent, icon: $('state-tag').firstElementChild.textContent,
+      muted: !$('muted-flag').hidden, fill: $('ruler-fill').style.width,
+      cue: { seq: cueSeq, show: banner.classList.contains('show'), text: banner.textContent,
+        visualOnly: banner.dataset.visualOnly === 'true', hold: cueHold }
+    };
+  }
+
+  function sendPopout(force = false) {
+    const open = popup && !popup.closed;
+    if (!open && !(channel && now() - popupHeard < 10000)) return;
+    const snap = popSnapshot();
+    const k = JSON.stringify(snap);
+    if (!force && k === popKey) return;
+    popKey = k;
+    const message = { type: 'mat-projector', snap };
+    try { channel?.postMessage(message); } catch { /* The direct route below still works. */ }
+    try { if (open) popup.postMessage(message, location.origin === 'null' ? '*' : location.origin); } catch { /* Window closed meanwhile. */ }
+  }
+
+  function heardFromPopout(source) {
+    popupHeard = now();
+    if (source && source !== window && typeof source.postMessage === 'function') popup = source;
+    sendPopout(true);
+  }
+  window.addEventListener('message', event => {
+    // Only our own page (same origin; 'null' for the single file) may ask for the clock.
+    if (event.data?.type === 'mat-projector-hello' && event.source && event.source !== window && event.origin === location.origin) heardFromPopout(event.source);
+  });
+  channel?.addEventListener('message', event => { if (event.data?.type === 'mat-projector-hello') heardFromPopout(null); });
+
+  $('popout').addEventListener('click', () => {
+    if (popup && !popup.closed) { try { popup.focus(); } catch { /* Ignore. */ } sendPopout(true); return; }
+    let url = 'index.html?view=projector';
+    try { const u = new URL(location.href); u.searchParams.set('view', 'projector'); u.hash = ''; url = u.href; } catch { /* Relative URL. */ }
+    let opened = null;
+    try { opened = window.open(url, 'mat-projector', 'popup=yes,width=1280,height=760'); } catch { opened = null; }
+    if (!opened) {
+      clockNotice = 'The browser blocked the projector window. Allow pop-ups for this page, then press Projector window again.';
+    } else {
+      popup = opened;
+      popKey = '';
+    }
+    render();
+  });
+
   // Read-only hooks for automated checks (no effect on timing).
   window.MATTimerDebug = Object.freeze({
     cueLog, settings, rooms: () => Array.from(models, ([id, e]) => ({ id, name: e.name, preset: e.timer.preset.id,
       state: e.timer.state, cues: e.timer.preset.cues, schedule: e.timer.preset.schedule })),
     active: () => active, exportData, importData, myDefaults: () => myDefaults,
     // T2 hooks for the tests.
-    audio, soundBlocks, now, checkImport, requestImport, onScreen, missed: () => missed,
+    audio, now, checkImport, requestImport, onScreen, missed: () => missed,
     clockNotice: () => clockNotice, timer: number => models.get(number ?? active)?.timer
   });
 
   applySettings();
+  syncHiddenBeat();
   beat();
   setInterval(beat, 100);
+
+  // ---------- t56703 POP-OUT PROJECTOR WINDOW (projector side) ----------
+  // Runs instead of the app in a window opened with ?view=projector. Draws only the stage: room, round, the
+  // big clock, the state tag and the cue strip, in the control window's look (colorblind / high contrast
+  // included). It stores nothing and makes no sound. Click or press F for fullscreen.
+  function projectorView() {
+    const body = document.body;
+    body.classList.add('popout', 'projecting');
+    document.title = 'Projector - Mu Alpha Theta Timer';
+    const root = document.documentElement;
+    const banner = $('cue-banner');
+    const wait = $('popout-wait');
+    let seq = null;
+    let hideTimer = null;
+    let heard = 0;
+    let bc = null;
+    try { bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(channelName) : null; } catch { bc = null; }
+    const put = (el, value) => { if (el.textContent !== value) el.textContent = value; };
+    const apply = snap => {
+      if (!snap || typeof snap !== 'object') return;
+      heard = Date.now();
+      if (!wait.hidden) wait.hidden = true;
+      for (const k of ['theme', 'design', 'contrast', 'colorblind']) if (typeof snap[k] === 'string' && root.dataset[k] !== snap[k]) root.dataset[k] = snap[k];
+      put($('room-name'), String(snap.room || ''));
+      put($('mode-name'), String(snap.mode || ''));
+      put($('counter'), String(snap.counter || ''));
+      $('counter').hidden = !snap.counter;
+      put($('digits'), String(snap.digits || ''));
+      $('digits').classList.toggle('long', Boolean(snap.long));
+      $('digits').classList.toggle('lead', Boolean(snap.lead));
+      put($('clock-label'), String(snap.label || ''));
+      $('stage').dataset.stage = String(snap.stage || 'normal');
+      $('stage').dataset.state = String(snap.state || 'ready');
+      $('state-tag').dataset.tag = String(snap.tag || 'ready');
+      put($('state-tag-text'), String(snap.tagText || ''));
+      put($('state-tag').firstElementChild, String(snap.icon || ''));
+      $('muted-flag').hidden = !snap.muted;
+      $('ruler-fill').style.width = typeof snap.fill === 'string' && /^[\d.]+%$/.test(snap.fill) ? snap.fill : '0%';
+      const c = snap.cue || {};
+      if (!c.show) {
+        banner.classList.remove('show');
+      } else if (c.seq !== seq || !banner.classList.contains('show')) {
+        put(banner, String(c.text || ''));
+        banner.dataset.visualOnly = String(Boolean(c.visualOnly));
+        banner.classList.remove('show');
+        void banner.offsetWidth;
+        banner.classList.add('show');
+        clearTimeout(hideTimer);
+        hideTimer = setTimeout(() => banner.classList.remove('show'), Math.min(10000, Math.max(1000, Number(c.hold) || 2600)));
+      }
+      seq = c.seq;
+    };
+    window.addEventListener('message', event => {
+      if (event.source !== window.opener || event.origin !== location.origin || event.data?.type !== 'mat-projector') return;
+      apply(event.data.snap);
+    });
+    bc?.addEventListener('message', event => { if (event.data?.type === 'mat-projector') apply(event.data.snap); });
+    const hello = () => {
+      const m = { type: 'mat-projector-hello' };
+      try { window.opener?.postMessage(m, location.origin === 'null' ? '*' : location.origin); } catch { /* Opener gone. */ }
+      try { bc?.postMessage(m); } catch { /* No channel. */ }
+    };
+    hello();
+    setInterval(() => {
+      // Ask again while nothing arrives (for example while the control window reloads).
+      if (Date.now() - heard > 1500) hello();
+      const stale = Date.now() - heard > 4000;
+      if (wait.hidden !== !stale) wait.hidden = !stale;
+    }, 1000);
+    const toggleFull = () => {
+      try {
+        if (document.fullscreenElement) document.exitFullscreen();
+        else document.documentElement.requestFullscreen?.();
+      } catch { /* Fullscreen not available: the window can be maximised by hand. */ }
+    };
+    $('stage').addEventListener('click', toggleFull);
+    document.addEventListener('keydown', event => { if (event.key.toLowerCase() === 'f') toggleFull(); });
+  }
 })();

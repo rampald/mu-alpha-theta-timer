@@ -18,8 +18,10 @@ test('every round type is in the selector groups exactly once', () => {
   const listed = groups.flatMap(([, ids]) => ids);
   assert.deepEqual([...listed].sort(), [...allIds].sort());
   assert.equal(new Set(listed).size, listed.length);
-  assert.equal(allIds.length, 14);
-  for (const id of ['state-2027-mental-math', 'state-2027-speed-math', 'state-2027-community-service-qa',
+  // t56703: Community Service Q&A removed; Tiebreaker and State Relays 2-minute rounds added.
+  assert.equal(allIds.length, 15);
+  assert.ok(!allIds.some(id => /community|service/i.test(id + titles[id])));
+  for (const id of ['state-2027-mental-math', 'state-2027-speed-math', 'state-2027-math-relays-rounds', 'tiebreaker',
     'state-2027-math-relays', 'state-2027-ciphering', 'team', 'individual', 'hustle', 'ciphering', 'relay',
     'speed', 'mental', 'continuous', 'custom']) assert.ok(listed.includes(id), id);
 });
@@ -85,14 +87,12 @@ test('lead-in: off, 3 s, 5 s; Ready then Begin exactly at clock start', () => {
   assert.equal(r.start(0, 3)[0].label, 'Ready');
 });
 
-test('merged State presets keep their timing (t10046, t10562, t10633, t8327)', () => {
+test('State 2027 presets per Derek (t56703, Dec 19 5:20 PM)', () => {
   const mental = run(makePreset('state-2027-mental-math'));
   assert.deepEqual(mental.map(e => [e.kind, e.label, e.scheduled]), [
-    ['begin', 'Begin', 0], ['warning', 'One minute fifteen seconds', 405000], ['finish', 'Time', 480000]]);
+    ['begin', 'Begin', 0], ['warning', 'One minute', 420000], ['warning', 'Fifteen seconds', 465000], ['finish', 'Time', 480000]]);
   const speed = run(makePreset('state-2027-speed-math'));
-  assert.deepEqual(speed.map(e => [e.kind, e.scheduled]), [['begin', 0], ['finish', 900000]]);
-  const service = run(makePreset('state-2027-community-service-qa'));
-  assert.deepEqual(service.map(e => [e.kind, e.scheduled]), [['begin', 0], ['finish', 120000]]);
+  assert.deepEqual(speed.map(e => [e.kind, e.scheduled]), [['begin', 0], ['warning', 840000], ['warning', 885000], ['finish', 900000]]);
   const relays = makePreset('state-2027-math-relays');
   assert.equal(relays.total, 360); assert.equal(relays.questions, 10);
   assert.deepEqual(relays.schedule.map(c => c.kind), ['finish']);
@@ -115,8 +115,8 @@ test('classic preset timings are unchanged', () => {
 test('default notifications per preset', () => {
   assert.deepEqual(defaultCues('team'), { marks: [15], boundary: true, halfway: false, countdown: false, finish: true, visual: {} });
   assert.deepEqual(defaultCues('individual').marks, [900, 300, 60]);
-  assert.deepEqual(defaultCues('state-2027-mental-math').marks, [75]);
-  assert.deepEqual(defaultCues('state-2027-speed-math').marks, []);
+  assert.deepEqual(defaultCues('state-2027-mental-math').marks, [60, 15]);
+  assert.deepEqual(defaultCues('state-2027-speed-math').marks, [60, 15]);
   assert.deepEqual(defaultCues('custom', { total: 900, marks: [60, 300] }).marks, [300, 60]);
 });
 

@@ -109,7 +109,7 @@ class RoomAudio {
     let all = this.voices();
     // T2 (Astra B12): offline, a network voice cannot speak. Use only voices installed on this device,
     // even if a network voice was chosen earlier.
-    if (!online && all.some(v => v.localService)) all = all.filter(v => v.localService);
+    if (!online) all = all.filter(v => v.localService);
     if (this.voiceURI) {
       const chosen = all.find(v => v.voiceURI === this.voiceURI);
       if (chosen) return chosen;
@@ -119,10 +119,20 @@ class RoomAudio {
     return english.slice().sort((a, b) => RoomAudio.score(b, online) - RoomAudio.score(a, online))[0];
   }
 
+  // Offline with nothing but network voices, speech would be silence. An empty list only means that the
+  // browser has not loaded its voices yet, so speech is still tried then.
+  speechUsable() {
+    if (typeof SpeechSynthesisUtterance !== 'function' || !window.speechSynthesis) return false;
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) return true;
+    const all = this.voices();
+    return !all.length || all.some(v => v.localService);
+  }
+
   // Kept for older callers.
   localVoice() { return this.pickVoice(); }
 
   cancel() {
+    this.turn = (this.turn || 0) + 1; // A word still waiting, or one we stop ourselves, is not a failure.
     clearTimeout(this.speechTimer);
     try {
       const engine = window.speechSynthesis;
@@ -185,7 +195,7 @@ class RoomAudio {
     let style = options.style || this.style;
     const speak = options.voice ?? this.voice;
     const text = event.speech ?? event.label;
-    const canSpeak = Boolean(speak && text && typeof SpeechSynthesisUtterance === 'function' && window.speechSynthesis);
+    const canSpeak = Boolean(speak && text && this.speechUsable());
     // T2 (Astra B13): "Voice only" with no usable speech would be silence, so the soft chime plays instead.
     if (style === 'none' && !canSpeak && options.voice !== false) style = 'chime';
     const delay = canSpeak ? RoomAudio.speechDelay(event.tone, style) : 0;
@@ -200,18 +210,39 @@ class RoomAudio {
         event.tone === 'tick' ? 0.16 : under ? 0.15 : 0.26);
     });
     if (!canSpeak) return 0;
+    const turn = this.turn;
+    const due = performance.now() + delay;
+    const fresh = () => turn === this.turn && performance.now() - due < 1500;
+    // Speech that fails must not turn an enabled cue into silence: say so, and give the tone if none played.
+    const failed = () => {
+      if (turn !== this.turn) return;
+      this.error = 'Speech failed: tones only. Try another voice.';
+      this.speechFailed = true;
+      if (!notes.length && fresh() && this.ready && !this.muted) {
+        RoomAudio.motif(event.tone).forEach((frequency, i) => this.note(frequency, this.context.currentTime + 0.015 + i * 0.18, 0.55, 'chime', 0.26));
+      }
+      this.onChange();
+    };
     const say = () => {
       this.speechTimer = null;
+      if (!fresh()) return; // Held up past its moment: an old command is worse than none.
       try {
         // T2 (Carbon 5): if the voice list is not loaded yet, still speak with the browser's default voice.
         const voice = this.pickVoice();
         const speech = new SpeechSynthesisUtterance(text);
         if (voice) { speech.voice = voice; speech.lang = voice.lang; } else speech.lang = 'en-US';
         speech.volume = this.volume;
+        speech.onerror = e => { if (!['canceled', 'interrupted'].includes(e?.error)) failed(); };
+        speech.onstart = () => {
+          if (!this.speechFailed) return;
+          this.speechFailed = false;
+          this.error = '';
+          this.onChange();
+        };
         speech.rate = 1;
         if (typeof window.speechSynthesis.resume === 'function') window.speechSynthesis.resume();
         window.speechSynthesis.speak(speech);
-      } catch { /* Tones and the visual cue still work. */ }
+      } catch { failed(); }
     };
     if (delay) this.speechTimer = setTimeout(say, delay);
     else say();

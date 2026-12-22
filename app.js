@@ -11,6 +11,7 @@
     saveRun, restoreRun, isRelays, stateRelayRounds, tiebreakSeconds, tiebreakDefault } = TimerCore;
   const $ = id => document.getElementById(id);
   const channelName = 'mat-timer-projector';
+  const channelQuiet = 4000; // ms without news before a projector window listens to another control window
   // t56703: the pop-out projector window runs this same page with ?view=projector. It owns no clock: it only
   // draws what the control window sends, so closing it can never stop or change a round.
   let viewParam = '';
@@ -29,10 +30,15 @@
   const monoBase = Date.now() - (perf ? perf.now() : 0);
   let monoShift = 0;
   let lastRel = 0;
+  let savedRel = 0; // how far the computer's clock was from the steady clock at the last save
   let clockNotice = null;
   let missed = null;
   let storageOk = true;
   let leaving = false;
+  // 'waiting' until this tab is known to be the only control tab, 'held' while it is, 'shared' in a browser
+  // that cannot tell, 'standby' when another tab runs the clocks.
+  let control = 'shared';
+  let otherTab = false;
   const now = () => perf ? monoBase + perf.now() + monoShift : Date.now();
   const models = new Map();
   const designs = ['scoreboard', 'chalk', 'swiss', 'classic'];
@@ -47,15 +53,21 @@
   let myDefaults = null;
   try { myDefaults = JSON.parse(localStorage.getItem(mineKey)); } catch { /* Storage is optional. */ }
   // t56703 (review S1): choices saved by earlier builds still hold the old State Speed (no warnings) and State
-  // Mental (1:15) defaults. Saves from before this build (no cuesV 3) drop those two entries, so the rooms get
-  // Derek's new 1 min + 15 s warnings. A save made by this build is kept as the proctor set it.
+  // Mental (1:15) defaults. In saves from before this build (no cuesV 3) those two get Derek's new
+  // 1 min + 15 s warnings; every other choice in them (Visual only, a silent Time, extra warnings) is kept.
   const cuesVersion = 3;
   function migrateCues(cues, version) {
     if (!cues || typeof cues !== 'object') return cues;
     const out = { ...cues };
-    const mental = out['state-2027-mental-math'];
-    if (mental && (version !== cuesVersion || (Array.isArray(mental.marks) && mental.marks.includes(75)))) delete out['state-2027-mental-math'];
-    if (out['state-2027-speed-math'] && version !== cuesVersion) delete out['state-2027-speed-math'];
+    for (const id of ['state-2027-mental-math', 'state-2027-speed-math']) {
+      const old = out[id];
+      if (!old || typeof old !== 'object') continue;
+      const marks = Array.isArray(old.marks) ? old.marks : [];
+      if (version === cuesVersion && !marks.includes(75)) continue;
+      const { m75, ...visual } = old.visual && typeof old.visual === 'object' ? old.visual : {};
+      if (m75 === true) visual.m60 = visual.m15 = true; // 1:15 was Visual only, so its replacements are too.
+      out[id] = { ...old, marks: [...new Set([...marks.filter(m => m !== 75), 60, 15])], visual };
+    }
     return out;
   }
   if (myDefaults && typeof myDefaults === 'object') myDefaults.cues = migrateCues(myDefaults.cues, myDefaults.cuesV);
@@ -130,6 +142,7 @@
   const cueLog = [];
   // t56703: cues that happened while this page was hidden, shown to the proctor on return.
   let awayLog = [];
+  let returning = false; // true while the first beat after a hidden spell settles what came due meanwhile
   let awayNote = null;
   let resumeNote = null;
   let popup = null;
@@ -250,9 +263,11 @@
 
   function saveSettings() {
     // An import has already written the new settings and the page is reloading: write nothing over them.
-    if (leaving) return storageOk;
+    // Only the control tab writes: a second tab must never replace the running round with its own copy.
+    if (leaving || control === 'waiting' || control === 'standby') return storageOk;
     const time = now();
     const wall = Date.now();
+    if (perf) savedRel = wall - (monoBase + perf.now());
     // t56703: each room's run (round, running/paused, clock anchored to wall time, cues already fired).
     const rooms = Array.from(models.values(), ({ timer, custom, name, cuesBy }) => ({ id: timer.preset.id, custom, name, cues: cuesBy,
       run: saveRun(timer, time, wall) }));
@@ -270,7 +285,7 @@
   const ownsPause = (owner, timer) => owner?.timer === timer && owner.number === active &&
     owner.question === timer.question && owner.context === endContext;
   const useDuration = seconds => format(seconds * 1000);
-  const shouldHold = () => settings.wake && document.visibilityState === 'visible' &&
+  const shouldHold = () => control !== 'standby' && settings.wake && document.visibilityState === 'visible' &&
     Array.from(models.values()).some(({ timer }) => busy(timer));
   const restartClass = (el, name) => { el.classList.remove(name); void el.offsetWidth; el.classList.add(name); };
 
@@ -421,11 +436,13 @@
     lastVisual = null;
   }
 
+  const isAway = () => document.visibilityState !== 'visible' || returning;
+
   function showVisual(event, number = active) {
     const entry = models.get(number);
     cueLog.push({ room: number, label: event.label, kind: event.kind, audio: event.audio !== false, shownAt: now() });
     if (cueLog.length > 300) cueLog.shift();
-    if (document.visibilityState !== 'visible' && entry && event.kind !== 'test' && event.kind !== 'preview') {
+    if (isAway() && entry && event.kind !== 'test' && event.kind !== 'preview') {
       // Hidden page: the tab title carries the cue, and the cue is listed for the proctor's return.
       awayLog.push({ room: entry.name, label: event.label, selected: number === active, sounded: false });
       if (awayLog.length > 50) awayLog.shift();
@@ -471,7 +488,10 @@
     if (lastVisual !== event) showVisual(event);
     const delay = audio.play(spoken(event), options);
     const away = awayLog[awayLog.length - 1];
-    if (document.visibilityState !== 'visible' && away && away.label === event.label) away.sounded = true;
+    if (isAway() && away && away.label === event.label) {
+      if (audio.muted || !audio.volume) away.muted = true;
+      else if (audio.ready) away.sounded = true;
+    }
     return delay;
   }
 
@@ -479,8 +499,21 @@
   // or "Begin" is wrong once it is 1.5 s old. "Time" is still worth hearing a little late, never minutes later.
   const maxLate = event => event.kind === 'countdown' ? 900 : event.kind === 'finish' ? 10000 : 1500;
 
+  // An old warning is still shown (every cue is), but in words that cannot be read as the time left now.
+  const asEarlier = event => ({ ...event, label: 'Earlier: ' + event.label });
+
   function noteMissed(event) {
     missed = { label: event.label, count: (missed?.count || 0) + 1 };
+  }
+
+  // Cues overtaken by a later one before this page ran again. They are not replayed, but never left out.
+  function noteSkipped(events, number) {
+    const entry = models.get(number);
+    for (const event of events) {
+      if (number === active) noteMissed(event);
+      if (isAway() && entry) awayLog.push({ room: entry.name, label: event.label, selected: number === active, missed: true });
+    }
+    if (awayLog.length > 50) awayLog.splice(0, awayLog.length - 50);
   }
 
   function announce(event) {
@@ -509,15 +542,24 @@
     if (!events.length) return;
     retireSoundTest();
     const latest = events[events.length - 1];
+    noteSkipped(events.filter(e => e.scheduled !== latest.scheduled), active);
     // T2 (Astra B09, review m2): two warnings due at the same instant (Halfway and "Thirty seconds") are shown
-    // and spoken as one cue. If either is visual only, the pair is visual only.
+    // as one cue. A sound that is switched on always plays, so only the ones set to Visual only stay unspoken.
     const same = events.filter(e => e.kind === 'warning' && e.scheduled === latest.scheduled);
+    const heard = same.filter(e => e.audio !== false);
     const event = latest.kind === 'warning' && same.length > 1 ? {
-      ...latest, label: same.map(e => e.label).join(' \u00b7 '), say: same.map(e => e.label).join('. '),
-      full: same.map(e => e.full).join(' '), audio: same.every(e => e.audio !== false)
+      ...(heard[heard.length - 1] || latest), label: same.map(e => e.label).join(' \u00b7 '),
+      say: heard.map(e => e.label).join('. '), full: heard.map(e => e.full).join(' '), audio: heard.length > 0
     } : latest;
-    if (time - event.scheduled <= maxLate(event)) announce(event);
-    else { showVisual(event); noteMissed(event); }
+    // timer.last is empty when the minute or round this cue belonged to is already over.
+    const over = event.kind !== 'finish' && !room().timer.last;
+    if (over) noteSkipped([event], active);
+    else if (time - event.scheduled <= maxLate(event)) announce(event);
+    else {
+      showVisual(event.kind === 'finish' ? event : asEarlier(event));
+      noteMissed(event);
+      if (isAway() && awayLog.length) awayLog[awayLog.length - 1].missed = true;
+    }
   }
 
   function checkClock() {
@@ -525,11 +567,15 @@
     const rel = Date.now() - (monoBase + perf.now());
     const jump = rel - lastRel;
     lastRel = rel;
+    // A saved running clock is tied to the computer's clock. When that has moved, save again, or a crash and
+    // reopen would add the difference to the round.
+    if (Math.abs(rel - savedRel) >= 250 && Math.abs(jump) < 2000) saveSettings();
     if (Math.abs(jump) < 2000) return; // Small corrections are ignored: the steady clock is the round clock.
     // The wall clock ran ahead of the steady clock by seconds: the device slept (real time passed while this
     // page stood still) or its clock was set forward. A sleeping laptop does not stop a round, so the round
     // clock moves on by that much and the proctor is told. A clock set BACK never touches the round.
     if (jump > 0) monoShift += jump;
+    saveSettings();
     if (Array.from(models.values()).some(({ timer }) => busy(timer))) {
       clockNotice = jump > 0
         ? 'This device slept or its clock jumped ahead ' + Math.round(jump / 1000) + ' s while a round was running. The round clock moved on by that much. Check the time.'
@@ -538,12 +584,19 @@
   }
 
   function beat() {
+    if (control === 'standby') return;
     checkClock();
     const time = now();
     for (const [number, { timer }] of models) {
+      const segment = timer.segIndex;
       const events = timer.tick(time);
+      // A new minute or round without a cue of its own: take the old one's strip ("One") down.
+      if (number === active && timer.segIndex !== segment && !timer.last) hideCue();
       if (number === active) dispatch(events, time);
-      else if (events.length) showVisual(events[events.length - 1], number); // Unselected rooms: visual only.
+      else if (events.length) { // Unselected rooms: visual only.
+        noteSkipped(events.slice(0, -1), number);
+        showVisual(events[events.length - 1], number);
+      }
     }
     render(time);
     syncWake();
@@ -585,14 +638,17 @@
   function onVisibility() {
     syncHiddenBeat();
     if (document.visibilityState === 'visible') {
+      // A frozen tab has cues still to settle. Do that first, so the note below lists them too.
+      returning = true;
+      try { beat(); } finally { returning = false; }
       document.title = baseTitle;
       if (awayLog.length) {
-        const items = awayLog.slice(-8).map(a => a.room + ': ' + a.label + (a.sounded ? ' (sounded)' : a.selected ? '' : ' (shown on its tile)'));
+        const items = awayLog.slice(-8).map(a => a.room + ': ' + a.label + (a.missed ? ' (missed)' : a.muted ? ' (muted)' : a.sounded ? ' (sounded)' : a.selected ? '' : ' (shown on its tile)'));
         awayNote = 'While this page was hidden: ' + items.join('; ') + (awayLog.length > 8 ? ' (and ' + (awayLog.length - 8) + ' earlier)' : '') + '.';
         awayLog = [];
         // Show the latest cue of this room again, so the proctor sees what was missed.
         const last = room().timer.last;
-        if (last && live(room().timer)) showAgain(last);
+        if (last && live(room().timer)) showAgain(now() - (last.scheduled ?? 0) > maxLate(last) ? asEarlier(last) : last);
       }
     } else saveSettings();
     beat();
@@ -796,6 +852,7 @@
     if (resumeNote) lines.push(resumeNote);
     if (awayNote) lines.push(awayNote);
     if (clockNotice) lines.push(clockNotice);
+    if (otherTab) lines.push('This timer is also being used in another tab or window of this browser. Close one: two tabs repeat cues and overwrite each other\'s clocks.');
     if (missed) lines.push('Not announced, because this page was not running on time (closed, reloading or a sleeping device): ' +
       missed.label + (missed.count > 1 ? ' (and ' + (missed.count - 1) + ' before it)' : '') + '.');
     // Browsers allow sound only after a tap on the page (after a reload too). Say so while a clock is live.
@@ -811,7 +868,7 @@
     if (box.hidden !== !text) box.hidden = !text;
     setText($('proctor-note-text'), text);
   }
-  $('proctor-note-dismiss').addEventListener('click', () => { clockNotice = null; missed = null; resumeNote = null; awayNote = null; render(); });
+  $('proctor-note-dismiss').addEventListener('click', () => { clockNotice = null; otherTab = false; missed = null; resumeNote = null; awayNote = null; render(); });
 
   // ---------- Notifications (per room, per round type) ----------
   function cueEnabled(p, row) {
@@ -1184,6 +1241,7 @@
   }
 
   function startAction() {
+    if (control === 'standby') return;
     // (review M4) An idle tiebreaker room always starts with the current tiebreaker length.
     if (room().timer.preset.id === 'tiebreaker' && !live(room().timer) && room().timer.preset.total !== settings.tiebreak &&
       ['ready', 'finished'].includes(room().timer.state)) setPreset('tiebreaker');
@@ -1204,7 +1262,14 @@
       if (timer.state === 'paused') { cancelSound(); hideCue(); }
       else dispatch(due, time);
     } else if (timer.state === 'paused') timer.resume(time);
-    else if (timer.preset.questions) { timer.next(); hideCue(); }
+    else if (timer.preset.questions) {
+      // "Time" already being spoken may finish. One still waiting for the browser's sound is dropped, or it
+      // would be announced over the next question.
+      audioDelivery++;
+      pendingCue = null;
+      timer.next();
+      hideCue();
+    }
     else {
       timer.reset();
       dispatch(timer.start(time, leadFor(timer)), time);
@@ -1390,7 +1455,9 @@
   function stopQuestion(timer, time, due) {
     cancelSound();
     hideCue();
-    dispatch(due.concat(timer.stop(time)), time);
+    const events = due.concat(timer.stop(time));
+    // A warning due on the instant of End belongs to a question that is over: no command after a stop.
+    if (timer.state === 'finished') dispatch(events, time);
     beat();
   }
 
@@ -2042,7 +2109,11 @@
     } catch { /* Audio stays off until the next tap. */ }
   });
   document.addEventListener('visibilitychange', onVisibility);
-  window.addEventListener('pageshow', beat);
+  window.addEventListener('pageshow', event => {
+    // A page brought back from the browser's Back list no longer owns the clocks: load it fresh.
+    if (event.persisted && lockManager) location.reload();
+    else beat();
+  });
   window.addEventListener('beforeinstallprompt', event => {
     event.preventDefault();
     installPrompt = event;
@@ -2069,6 +2140,14 @@
   // ---------- t56703 POP-OUT PROJECTOR WINDOW (control side) ----------
   // The control window sends what the stage shows (clock, state, cue strip, look) to the projector window
   // whenever it changes. The projector window has no clock of its own, so closing it never stops a round.
+  // Every message names its control window, and each control window has its own projector window, so two
+  // control windows never draw on the same projector. The name survives a reload of this tab.
+  let controlId = '';
+  try { controlId = sessionStorage.getItem('mat-timer-control') || ''; } catch { /* Storage is optional. */ }
+  if (!controlId) {
+    controlId = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    try { sessionStorage.setItem('mat-timer-control', controlId); } catch { /* A new name after each reload. */ }
+  }
   let channel = null;
   try { channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(channelName) : null; } catch { channel = null; }
 
@@ -2089,13 +2168,14 @@
   }
 
   function sendPopout(force = false) {
+    if (control === 'standby') return;
     const open = popup && !popup.closed;
     if (!open && !(channel && now() - popupHeard < 10000)) return;
     const snap = popSnapshot();
     const k = JSON.stringify(snap);
     if (!force && k === popKey) return;
     popKey = k;
-    const message = { type: 'mat-projector', snap };
+    const message = { type: 'mat-projector', from: controlId, snap };
     try { channel?.postMessage(message); } catch { /* The direct route below still works. */ }
     try { if (open) popup.postMessage(message, location.origin === 'null' ? '*' : location.origin); } catch { /* Window closed meanwhile. */ }
   }
@@ -2116,7 +2196,7 @@
     let url = 'index.html?view=projector';
     try { const u = new URL(location.href); u.searchParams.set('view', 'projector'); u.hash = ''; url = u.href; } catch { /* Relative URL. */ }
     let opened = null;
-    try { opened = window.open(url, 'mat-projector', 'popup=yes,width=1280,height=760'); } catch { opened = null; }
+    try { opened = window.open(url, 'mat-projector-' + controlId, 'popup=yes,width=1280,height=760'); } catch { opened = null; }
     if (!opened) {
       clockNotice = 'The browser blocked the projector window. Allow pop-ups for this page, then press Projector window again.';
     } else {
@@ -2136,6 +2216,58 @@
     clockNotice: () => clockNotice, timer: number => models.get(number ?? active)?.timer
   });
 
+  // ---------- One control tab ----------
+  // Two tabs would speak every cue twice and save over each other. A browser lock lets one tab run the clocks;
+  // another tab says so and can take over. The lock goes by itself when its tab closes or crashes.
+  const lockManager = typeof navigator.locks?.request === 'function' ? navigator.locks : null;
+  const takeKey = 'mat-timer-take-over';
+
+  function standBy() {
+    control = 'standby';
+    cancelSound();
+    hideCue();
+    syncWake();
+    for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close('cancel');
+    for (const el of document.querySelectorAll('.masthead, .workspace')) el.inert = true;
+    $('other-tab').hidden = false;
+    $('other-tab-take').focus();
+  }
+
+  // A reload can ask before the old page has let go, so ask for two seconds before giving way.
+  function claimControl(take, tries = 8) {
+    control = 'waiting';
+    lockManager.request('famat-mat-timer-control', take ? { steal: true } : { ifAvailable: true }, lock => {
+      if (!lock) {
+        if (tries > 1) setTimeout(() => claimControl(false, tries - 1), 250);
+        else standBy();
+        return undefined;
+      }
+      control = 'held';
+      saveSettings();
+      return new Promise(() => {}); // Kept until this page closes or another tab takes over.
+    }).catch(() => {
+      if (control === 'held') return standBy(); // Another tab took over.
+      control = 'shared'; // This browser refuses locks here (some do for a file on disk): warn instead.
+      saveSettings();
+    });
+  }
+  $('other-tab-take').addEventListener('click', () => {
+    try {
+      sessionStorage.setItem(takeKey, '1');
+      location.reload(); // Reads the other tab's latest save, then takes over.
+    } catch { setText($('other-tab-text'), 'Close the other tab, then reload this page.'); }
+  });
+  window.addEventListener('storage', event => {
+    if (event.key !== key || control !== 'shared' || leaving) return;
+    otherTab = true;
+    render();
+  });
+  if (lockManager) {
+    let take = false;
+    try { take = sessionStorage.getItem(takeKey) === '1'; sessionStorage.removeItem(takeKey); } catch { /* Ask normally. */ }
+    claimControl(take);
+  }
+
   applySettings();
   syncHiddenBeat();
   beat();
@@ -2148,6 +2280,10 @@
   function projectorView() {
     const body = document.body;
     body.classList.add('popout', 'projecting');
+    // These lines are not sent to this window, so they would keep their start-up words ("Ready", "Ready to
+    // start") at Time. The state tag, the clock and the cue strip carry the state here.
+    for (const el of [$('status'), document.querySelector('.stage-bottom')]) el.hidden = true;
+    $('room-name').tabIndex = -1; // Not a control in this window.
     document.title = 'Projector - Mu Alpha Theta Timer';
     const root = document.documentElement;
     const banner = $('cue-banner');
@@ -2155,6 +2291,11 @@
     let seq = null;
     let hideTimer = null;
     let heard = 0;
+    // The control window put its name in this window's name. Opened from a file on disk, only the shared channel
+    // works, so without the name this window would wait four seconds before it trusted the first message.
+    const named = /^mat-projector-(.+)$/.exec(String(window.name || ''));
+    let owner = named ? named[1] : null;
+    const opened = Date.now();
     let bc = null;
     try { bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(channelName) : null; } catch { bc = null; }
     const put = (el, value) => { if (el.textContent !== value) el.textContent = value; };
@@ -2194,9 +2335,17 @@
     };
     window.addEventListener('message', event => {
       if (event.source !== window.opener || event.origin !== location.origin || event.data?.type !== 'mat-projector') return;
+      owner = event.data.from;
       apply(event.data.snap);
     });
-    bc?.addEventListener('message', event => { if (event.data?.type === 'mat-projector') apply(event.data.snap); });
+    // The shared channel reaches every control window. Follow the one that opened this window; take another
+    // one only when ours has gone quiet (its tab was closed and the timer opened again).
+    bc?.addEventListener('message', event => {
+      if (event.data?.type !== 'mat-projector') return;
+      if (event.data.from !== owner && Date.now() - Math.max(heard, opened) < channelQuiet) return;
+      owner = event.data.from;
+      apply(event.data.snap);
+    });
     const hello = () => {
       const m = { type: 'mat-projector-hello' };
       try { window.opener?.postMessage(m, location.origin === 'null' ? '*' : location.origin); } catch { /* Opener gone. */ }
@@ -2206,7 +2355,7 @@
     setInterval(() => {
       // Ask again while nothing arrives (for example while the control window reloads).
       if (Date.now() - heard > 1500) hello();
-      const stale = Date.now() - heard > 4000;
+      const stale = Date.now() - heard > channelQuiet;
       if (wait.hidden !== !stale) wait.hidden = !stale;
     }, 1000);
     const toggleFull = () => {

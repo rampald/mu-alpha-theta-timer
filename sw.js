@@ -1,7 +1,7 @@
 'use strict';
 // Mu Alpha Theta Timer service worker. Bump version whenever any cached file changes.
 const prefix = 'mat-timer-' + self.registration.scope + ':';
-const version = prefix + '5-t56703-t3';
+const version = prefix + '6-t7200538';
 const assets = [
   './index.html', './styles.css', './timer-core.js', './audio.js', './app.js', './famat-logo.png',
   './manifest.webmanifest', './icon-192.png', './icon-512.png'
